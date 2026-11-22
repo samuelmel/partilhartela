@@ -252,6 +252,26 @@ export function describeConnectError(error: unknown): string {
   return 'Não foi possível conectar ao servidor de mídia. Verifique sua internet e tente de novo.';
 }
 
+/**
+ * Como `describeConnectError`, mas pergunta ao LiveKit o motivo da recusa: o SDK troca o HTTP 429
+ * (cota de minutos esgotada) por um erro genérico de conexão, que pareceria problema de internet.
+ */
+export async function describeConnectFailure(error: unknown, livekitUrl: string, token: string): Promise<string> {
+  try {
+    const base = livekitUrl.replace(/^ws/, 'http').replace(/\/+$/, '');
+    const response = await fetch(`${base}/rtc/v1/validate`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (response.status === 429) {
+      return 'O limite de uso do servidor de mídia acabou. Avise quem administra o PartilharTela.';
+    }
+  } catch {
+    // Sem resposta do LiveKit: fica a mensagem geral.
+  }
+  return describeConnectError(error);
+}
+
 export type ConnectionTone = 'ok' | 'warn' | 'off';
 
 export function describeConnection(state: ConnectionState): { label: string; tone: ConnectionTone } {

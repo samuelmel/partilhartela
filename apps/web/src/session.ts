@@ -1,5 +1,5 @@
 import { Room } from 'livekit-client';
-import { describeConnectError } from '../../../shared/ui/roomState';
+import { describeConnectFailure } from '../../../shared/ui/roomState';
 import { attachShareSounds } from '../../../shared/ui/shareSounds';
 
 export const tokenServer = import.meta.env.VITE_TOKEN_SERVER_URL ?? 'http://localhost:8787';
@@ -45,9 +45,10 @@ export async function connectRoom(grant: RoomGrant): Promise<Room> {
     attachShareSounds(room);
     return room;
   } catch (error) {
-    console.warn('[PartilharTela] Falha ao conectar no LiveKit:', error);
+    // Registra o erro original e o endereço (sem o token) que a mensagem amigável esconde.
+    console.warn('[PartilharTela] Falha ao conectar no LiveKit:', grant.livekitUrl, error);
     await room.disconnect();
-    throw new Error(describeConnectError(error));
+    throw new Error(await describeConnectFailure(error, grant.livekitUrl, grant.token));
   }
 }
 
