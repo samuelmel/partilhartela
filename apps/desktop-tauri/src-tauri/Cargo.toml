@@ -1,6 +1,6 @@
 [package]
 name = "partilhartela-tauri"
-version = "2.0.5"
+version = "2.1.0"
 description = "App Windows do PartilharTela (Tauri + Rust)"
 edition = "2021"
 rust-version = "1.77.2"

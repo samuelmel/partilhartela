@@ -2,6 +2,18 @@
 
 Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); versões seguem [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.1.0] - 2026-12-02
+
+### Novidades
+
+- **sala**: modo P2P de reserva. Quando a cota do LiveKit acaba, a sala passa para conexão direta: quem transmite envia a tela direto para cada pessoa (até 8 por transmissão, 2,5 Mbps cada) e o servidor só faz a sinalização.
+- **sala**: se a cota acaba com a sala aberta, todo mundo migra sozinho para o P2P e quem transmitia volta a transmitir.
+- **sala**: selo "Você está usando P2P" na lateral; ao clicar abre um balão explicando o que é e o que muda.
+
+### Correções
+
+- **sala**: quando o limite do LiveKit acaba, o app avisa isso em vez de pedir para verificar a internet.
+
 ## [2.0.5] - 2026-11-05
 
 Primeira linha do app Tauri (substitui o Electron, que está na linha 1.x).
