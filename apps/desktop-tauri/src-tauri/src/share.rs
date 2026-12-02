@@ -1,6 +1,7 @@
-// Transmissão da tela pelo Rust: conecta ao LiveKit como um segundo participante
-// (`<identity>-share`), captura a tela (DXGI) e o áudio do sistema (WASAPI) e publica.
-// A webview só pede o token e chama estes comandos; ela nunca fala mídia com o Rust.
+// Transmissão da tela pelo Rust. Dois modos compartilham o mesmo loop de captura/encoder:
+// - LiveKit (`start_share`): conecta como um segundo participante (`<identity>-share`) e publica.
+// - P2P (`p2p_start_share`, ver `p2p.rs`): um PeerConnection por espectador, sem servidor de mídia.
+// A webview só pede o token/negocia e chama estes comandos; ela nunca fala mídia com o Rust.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::media::audio::{self, run_loopback, AudioSource};
 use crate::media::capture::{bgra_to_nv12, parse_source, Capturer, SourceKind};
 use crate::media::encoder::Encoder;
+use crate::p2p::P2pHub;
 
 #[derive(Deserialize, Clone, Copy)]
 pub struct Quality {
@@ -42,13 +44,60 @@ fn emit_state(app: &AppHandle, state: &'static str, message: Option<String>) {
     let _ = app.emit("share:state", ShareStatePayload { state, message });
 }
 
+/// Para onde vai o vídeo codificado: um destino só (LiveKit) ou um por espectador (P2P).
+pub trait VideoSink: Send {
+    /// Sem espectador não vale a pena capturar/codificar (só P2P).
+    fn has_receivers(&self) -> bool {
+        true
+    }
+    fn send_encoded(&self, frame: &EncodedVideoFrame<'_>);
+    fn send_raw(&self, nv12: &[u8], width: u32, height: u32, timestamp_us: i64);
+    /// Alguém pediu quadro-chave (PLI/FIR ou espectador novo).
+    fn take_keyframe_request(&self) -> bool;
+    /// Taxa-alvo (bps) pedida pelo controle de congestionamento; em P2P é o menor pedido entre os espectadores.
+    fn take_rate_control_request(&self) -> Option<u64>;
+}
+
+/// Frame NV12 cru no formato do libwebrtc (usado quando o encoder do Windows não está disponível).
+pub fn nv12_frame(nv12: &[u8], width: u32, height: u32, timestamp_us: i64) -> VideoFrame<NV12Buffer> {
+    let mut buffer = NV12Buffer::new(width, height);
+    {
+        let (y, uv) = buffer.data_mut();
+        let luma = (width * height) as usize;
+        y[..luma].copy_from_slice(&nv12[..luma]);
+        uv[..nv12.len() - luma].copy_from_slice(&nv12[luma..]);
+    }
+    VideoFrame { rotation: VideoRotation::VideoRotation0, timestamp_us, frame_metadata: None, buffer }
+}
+
+/// Modo LiveKit: uma fonte de vídeo só.
+struct SingleSink(NativeVideoSource);
+
+impl VideoSink for SingleSink {
+    fn send_encoded(&self, frame: &EncodedVideoFrame<'_>) {
+        self.0.capture_encoded_frame(frame);
+    }
+    fn send_raw(&self, nv12: &[u8], width: u32, height: u32, timestamp_us: i64) {
+        self.0.capture_frame(&nv12_frame(nv12, width, height, timestamp_us));
+    }
+    fn take_keyframe_request(&self) -> bool {
+        self.0.take_keyframe_request()
+    }
+    fn take_rate_control_request(&self) -> Option<u64> {
+        self.0.take_rate_control_request().map(|request| request.target_bitrate_bps)
+    }
+}
+
+enum SessionKind {
+    LiveKit { room: Arc<Room>, video: LocalTrackPublication, audio: Option<LocalTrackPublication> },
+    P2p(Arc<P2pHub>),
+}
+
 pub struct ShareSession {
     id: u64,
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
-    room: Arc<Room>,
-    video: LocalTrackPublication,
-    audio: Option<LocalTrackPublication>,
+    kind: SessionKind,
     threads: Vec<JoinHandle<()>>,
     tasks: Vec<tauri::async_runtime::JoinHandle<()>>,
 }
@@ -60,11 +109,21 @@ pub struct ShareState {
     next_id: AtomicU64,
 }
 
+impl ShareState {
+    /// Hub P2P da transmissão atual (erro se não há transmissão P2P).
+    pub fn p2p_hub(&self) -> Result<Arc<P2pHub>, String> {
+        match self.current.lock().unwrap().as_ref().map(|session| &session.kind) {
+            Some(SessionKind::P2p(hub)) => Ok(hub.clone()),
+            _ => Err("Não há transmissão P2P em andamento.".to_owned()),
+        }
+    }
+}
+
 /// O que a thread de captura descobre antes de existir a fonte de vídeo.
-struct CaptureInfo {
-    size: (u32, u32),
+pub struct CaptureInfo {
+    pub size: (u32, u32),
     /// `true` = o encoder H.264 do Windows está ativo e a fonte é pré-codificada.
-    encoded: bool,
+    pub encoded: bool,
 }
 
 /// Libera o `busy` mesmo se o comando falhar no meio.
@@ -116,6 +175,48 @@ fn validate(quality: &Quality) -> Result<(), String> {
     Ok(())
 }
 
+/// Passos comuns aos dois modos antes de conectar: valida, trava `busy` e restaura janela minimizada.
+async fn begin(
+    app: &AppHandle,
+    quality: &Quality,
+    audio: &str,
+    audio_pid: Option<u32>,
+    source: Option<&str>,
+) -> Result<(Option<AudioSource>, Option<(SourceKind, u64)>), String> {
+    validate(quality)?;
+    let audio_source = audio_source(audio, audio_pid)?;
+    let source = source.map(parse_source).transpose()?;
+    emit_state(app, "starting", None);
+    if let Some((kind, id)) = source {
+        // Janela minimizada: o capturador só a enxerga depois de restaurada.
+        let _ = tauri::async_runtime::spawn_blocking(move || crate::sources::restore_if_minimized(kind, id)).await;
+    }
+    Ok((audio_source, source))
+}
+
+/// Uma sessão que sobrou (o webview perdeu a sala sem chamar `stop_share`) é encerrada antes da nova,
+/// senão a captura, o encoder e o áudio antigos ficariam rodando sem dono.
+async fn discard_previous(state: &ShareState) {
+    let previous = state.current.lock().unwrap().take();
+    if let Some(previous) = previous {
+        teardown(previous).await;
+    }
+}
+
+fn finish_start(app: &AppHandle, state: &ShareState, result: Result<ShareSession, String>) -> Result<(), String> {
+    match result {
+        Ok(session) => {
+            *state.current.lock().unwrap() = Some(session);
+            emit_state(app, "live", None);
+            Ok(())
+        }
+        Err(message) => {
+            emit_state(app, "error", Some(message.clone()));
+            Err(message)
+        }
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_share(
@@ -128,31 +229,176 @@ pub async fn start_share(
     source: Option<String>,
     audio_pid: Option<u32>,
 ) -> Result<(), String> {
-    validate(&quality)?;
-    let audio_source = audio_source(&audio, audio_pid)?;
-    let source = source.as_deref().map(parse_source).transpose()?;
     if state.busy.swap(true, Ordering::SeqCst) {
         return Err("Você já está transmitindo.".to_owned());
     }
     let _busy = BusyGuard(&state.busy);
-    emit_state(&app, "starting", None);
+    discard_previous(&state).await;
+    let (audio_source, source) = begin(&app, &quality, &audio, audio_pid, source.as_deref()).await?;
+    let result = connect_and_publish(&app, &state, url, token, quality, audio_source, source).await;
+    finish_start(&app, &state, result)
+}
 
-    if let Some((kind, id)) = source {
-        // Janela minimizada: o capturador só a enxerga depois de restaurada.
-        let _ = tauri::async_runtime::spawn_blocking(move || crate::sources::restore_if_minimized(kind, id)).await;
+/// Inicia a transmissão P2P: captura e encoder sobem já, cada espectador entra depois (`p2p_add_viewer`).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn p2p_start_share(
+    app: AppHandle,
+    state: State<'_, ShareState>,
+    quality: Quality,
+    audio: String,
+    source: Option<String>,
+    audio_pid: Option<u32>,
+    max_bitrate: u32,
+) -> Result<(), String> {
+    if !(100_000..=50_000_000).contains(&max_bitrate) {
+        return Err("Limite de bitrate P2P inválido.".to_owned());
     }
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("Você já está transmitindo.".to_owned());
+    }
+    let _busy = BusyGuard(&state.busy);
+    discard_previous(&state).await;
+    let (audio_source, source) = begin(&app, &quality, &audio, audio_pid, source.as_deref()).await?;
+    // Bitrate do encoder = min(qualidade escolhida, limite P2P).
+    let quality = Quality { bitrate: quality.bitrate.min(max_bitrate as u64), ..quality };
+    let result = start_p2p(&app, &state, quality, audio_source, source).await;
+    finish_start(&app, &state, result)
+}
 
-    match connect_and_publish(&app, &state, url, token, quality, audio_source, source).await {
-        Ok(session) => {
-            *state.current.lock().unwrap() = Some(session);
-            emit_state(&app, "live", None);
-            Ok(())
-        }
+/// Cria a thread de captura e espera ela informar o tamanho da tela e se há encoder do Windows.
+/// Devolve o canal para entregar o destino do vídeo (a captura só começa a enviar depois disso).
+async fn spawn_capture(
+    quality: Quality,
+    source: Option<(SourceKind, u64)>,
+    stop: &Arc<AtomicBool>,
+    rpg: &Arc<AtomicBool>,
+    error_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<(CaptureInfo, mpsc::Sender<Box<dyn VideoSink>>, Vec<JoinHandle<()>>), String> {
+    // A captura nasce numa thread própria (os objetos D3D não cruzam threads); ela avisa o tamanho da tela.
+    let (size_tx, size_rx) = mpsc::channel::<Result<CaptureInfo, String>>();
+    let (sink_tx, sink_rx) = mpsc::channel::<Box<dyn VideoSink>>();
+    let mut threads = Vec::new();
+    {
+        let (stop, rpg, error_tx) = (stop.clone(), rpg.clone(), error_tx.clone());
+        threads.push(std::thread::spawn(move || {
+            capture_loop(quality, source, stop, rpg, size_tx, sink_rx, error_tx);
+        }));
+    }
+    let size = tokio::task::spawn_blocking(move || size_rx.recv())
+        .await
+        .map_err(|_| "A captura da tela não iniciou.".to_owned())?
+        .map_err(|_| "A captura da tela não iniciou.".to_owned())
+        .and_then(|result| result);
+    match size {
+        Ok(info) => Ok((info, sink_tx, threads)),
         Err(message) => {
-            emit_state(&app, "error", Some(message.clone()));
+            stop.store(true, Ordering::SeqCst);
+            join_threads(threads).await;
             Err(message)
         }
     }
+}
+
+/// Áudio do sistema: thread WASAPI -> canal -> `capture_frame` da fonte de áudio.
+fn spawn_audio(
+    mode: AudioSource,
+    source: NativeAudioSource,
+    stop: &Arc<AtomicBool>,
+    muted: &Arc<AtomicBool>,
+    error_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    threads: &mut Vec<JoinHandle<()>>,
+    tasks: &mut Vec<tauri::async_runtime::JoinHandle<()>>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
+    let (stop, muted, error_tx) = (stop.clone(), muted.clone(), error_tx.clone());
+    threads.push(std::thread::spawn(move || {
+        if let Err(message) = run_loopback(mode, stop, muted, tx) {
+            let _ = error_tx.send(message);
+        }
+    }));
+    tasks.push(tauri::async_runtime::spawn(async move {
+        while let Some(samples) = rx.recv().await {
+            let frame = AudioFrame {
+                data: Cow::Owned(samples),
+                sample_rate: audio::SAMPLE_RATE,
+                num_channels: audio::CHANNELS,
+                samples_per_channel: 480,
+            };
+            if source.capture_frame(&frame).await.is_err() {
+                break;
+            }
+        }
+    }));
+}
+
+fn new_audio_source() -> NativeAudioSource {
+    NativeAudioSource::new(
+        AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false },
+        audio::SAMPLE_RATE,
+        audio::CHANNELS,
+        100,
+    )
+}
+
+/// Erros em andamento (captura, conexão): encerra a sessão e avisa a webview.
+fn spawn_error_watcher(
+    app: &AppHandle,
+    id: u64,
+    mut error_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> tauri::async_runtime::JoinHandle<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(message) = error_rx.recv().await {
+            let state = app.state::<ShareState>();
+            let session = {
+                let mut current = state.current.lock().unwrap();
+                if current.as_ref().map(|s| s.id) == Some(id) { current.take() } else { None }
+            };
+            if let Some(session) = session {
+                teardown(session).await;
+                emit_state(&app, "error", Some(message));
+            }
+        }
+    })
+}
+
+async fn start_p2p(
+    app: &AppHandle,
+    state: &ShareState,
+    quality: Quality,
+    audio_mode: Option<AudioSource>,
+    source: Option<(SourceKind, u64)>,
+) -> Result<ShareSession, String> {
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst);
+    let stop = Arc::new(AtomicBool::new(false));
+    let muted = Arc::new(AtomicBool::new(false));
+    let rpg = Arc::new(AtomicBool::new(false));
+    let (error_tx, error_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let (info, sink_tx, mut threads) = spawn_capture(quality, source, &stop, &rpg, &error_tx).await?;
+    let (width, height) = info.size;
+    let audio_source = audio_mode.is_some().then(new_audio_source);
+    let hub = Arc::new(P2pHub::new(
+        VideoResolution { width, height },
+        info.encoded,
+        quality.fps,
+        quality.bitrate,
+        audio_source.clone(),
+        rpg.clone(),
+    ));
+
+    let mut tasks = Vec::new();
+    if let (Some(mode), Some(source)) = (audio_mode, audio_source) {
+        spawn_audio(mode, source, &stop, &muted, &error_tx, &mut threads, &mut tasks);
+    }
+    if sink_tx.send(hub.sink()).is_err() {
+        stop.store(true, Ordering::SeqCst);
+        join_threads(threads).await;
+        return Err("A captura da tela terminou antes de começar.".to_owned());
+    }
+    tasks.push(spawn_error_watcher(app, id, error_rx));
+    Ok(ShareSession { id, stop, muted, kind: SessionKind::P2p(hub), threads, tasks })
 }
 
 async fn connect_and_publish(
@@ -168,31 +414,9 @@ async fn connect_and_publish(
     let stop = Arc::new(AtomicBool::new(false));
     let muted = Arc::new(AtomicBool::new(false));
     let rpg = Arc::new(AtomicBool::new(false));
-    let (error_tx, mut error_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (error_tx, error_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-    // A captura nasce numa thread própria (os objetos D3D não cruzam threads); ela avisa o tamanho da tela.
-    let (size_tx, size_rx) = mpsc::channel::<Result<CaptureInfo, String>>();
-    let (source_tx, source_rx) = mpsc::channel::<NativeVideoSource>();
-    let mut threads = Vec::new();
-    {
-        let (stop, rpg, error_tx) = (stop.clone(), rpg.clone(), error_tx.clone());
-        threads.push(std::thread::spawn(move || {
-            capture_loop(quality, source, stop, rpg, size_tx, source_rx, error_tx);
-        }));
-    }
-    let size = tokio::task::spawn_blocking(move || size_rx.recv())
-        .await
-        .map_err(|_| "A captura da tela não iniciou.".to_owned())?
-        .map_err(|_| "A captura da tela não iniciou.".to_owned())
-        .and_then(|result| result);
-    let info = match size {
-        Ok(info) => info,
-        Err(message) => {
-            stop.store(true, Ordering::SeqCst);
-            join_threads(threads).await;
-            return Err(message);
-        }
-    };
+    let (info, sink_tx, mut threads) = spawn_capture(quality, source, &stop, &rpg, &error_tx).await?;
     let (width, height) = info.size;
     let resolution = VideoResolution { width, height };
     let source = if info.encoded {
@@ -252,58 +476,21 @@ async fn connect_and_publish(
         }));
     }
 
-    // Áudio do sistema: thread WASAPI -> canal -> capture_frame.
     if let Some(source) = audio_source {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
-        let (stop, muted, error_tx) = (stop.clone(), muted.clone(), error_tx.clone());
-        let audio_from = audio_mode.unwrap_or(AudioSource::System);
-        threads.push(std::thread::spawn(move || {
-            if let Err(message) = run_loopback(audio_from, stop, muted, tx) {
-                let _ = error_tx.send(message);
-            }
-        }));
-        tasks.push(tauri::async_runtime::spawn(async move {
-            while let Some(samples) = rx.recv().await {
-                let frame = AudioFrame {
-                    data: Cow::Owned(samples),
-                    sample_rate: audio::SAMPLE_RATE,
-                    num_channels: audio::CHANNELS,
-                    samples_per_channel: 480,
-                };
-                if source.capture_frame(&frame).await.is_err() {
-                    break;
-                }
-            }
-        }));
+        spawn_audio(audio_mode.unwrap_or(AudioSource::System), source, &stop, &muted, &error_tx, &mut threads, &mut tasks);
     }
 
     // Entrega a fonte à thread de captura: ela começa a enviar frames.
-    if source_tx.send(source).is_err() {
+    if sink_tx.send(Box::new(SingleSink(source))).is_err() {
         stop.store(true, Ordering::SeqCst);
         join_threads(threads).await;
         let _ = room.close().await;
         return Err("A captura da tela terminou antes de começar.".to_owned());
     }
 
-    // Erros em andamento (captura, conexão): encerra a sessão e avisa a webview.
-    {
-        let app = app.clone();
-        tasks.push(tauri::async_runtime::spawn(async move {
-            if let Some(message) = error_rx.recv().await {
-                let state = app.state::<ShareState>();
-                let session = {
-                    let mut current = state.current.lock().unwrap();
-                    if current.as_ref().map(|s| s.id) == Some(id) { current.take() } else { None }
-                };
-                if let Some(session) = session {
-                    teardown(session).await;
-                    emit_state(&app, "error", Some(message));
-                }
-            }
-        }));
-    }
+    tasks.push(spawn_error_watcher(app, id, error_rx));
 
-    Ok(ShareSession { id, stop, muted, room, video, audio: audio_pub, threads, tasks })
+    Ok(ShareSession { id, stop, muted, kind: SessionKind::LiveKit { room, video, audio: audio_pub }, threads, tasks })
 }
 
 async fn publish_tracks(
@@ -337,12 +524,7 @@ async fn publish_tracks(
     if !with_audio {
         return Ok((video, None, None));
     }
-    let audio_source = NativeAudioSource::new(
-        AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false },
-        audio::SAMPLE_RATE,
-        audio::CHANNELS,
-        100,
-    );
+    let audio_source = new_audio_source();
     let audio_track = LocalAudioTrack::create_audio_track("screen-audio", RtcAudioSource::Native(audio_source.clone()));
     let audio = room
         .local_participant()
@@ -369,12 +551,17 @@ async fn teardown(session: ShareSession) {
     for task in &session.tasks {
         task.abort();
     }
-    let participant = session.room.local_participant();
-    let _ = participant.unpublish_track(&session.video.sid()).await;
-    if let Some(audio) = &session.audio {
-        let _ = participant.unpublish_track(&audio.sid()).await;
+    match &session.kind {
+        SessionKind::LiveKit { room, video, audio } => {
+            let participant = room.local_participant();
+            let _ = participant.unpublish_track(&video.sid()).await;
+            if let Some(audio) = audio {
+                let _ = participant.unpublish_track(&audio.sid()).await;
+            }
+            let _ = room.close().await;
+        }
+        SessionKind::P2p(hub) => hub.close_all(),
     }
-    let _ = session.room.close().await;
     join_threads(session.threads).await;
 }
 
@@ -401,9 +588,27 @@ pub async fn stop_share(app: AppHandle, state: State<'_, ShareState>) -> Result<
 pub async fn set_share_audio_muted(state: State<'_, ShareState>, muted: bool) -> Result<(), String> {
     let current = state.current.lock().unwrap();
     let session = current.as_ref().ok_or("Você não está transmitindo.")?;
-    let audio = session.audio.as_ref().ok_or("Esta transmissão não tem áudio para mutar.")?;
-    session.muted.store(muted, Ordering::SeqCst);
-    if muted { audio.mute() } else { audio.unmute() }
+    match &session.kind {
+        SessionKind::LiveKit { audio, .. } => {
+            let audio = audio.as_ref().ok_or("Esta transmissão não tem áudio para mutar.")?;
+            session.muted.store(muted, Ordering::SeqCst);
+            if muted { audio.mute() } else { audio.unmute() }
+        }
+        SessionKind::P2p(hub) => {
+            if !hub.has_audio() {
+                return Err("Esta transmissão não tem áudio para mutar.".to_owned());
+            }
+            // Mudo em P2P = a thread do WASAPI descarta as amostras (nada é empurrado à fonte Opus).
+            session.muted.store(muted, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+/// Modo RPG em transmissão P2P: o vídeo para (sem custo de banda), como no LiveKit.
+#[tauri::command]
+pub async fn p2p_set_rpg(state: State<'_, ShareState>, active: bool) -> Result<(), String> {
+    state.p2p_hub()?.set_rpg(active);
     Ok(())
 }
 
@@ -414,7 +619,7 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
     rpg: Arc<AtomicBool>,
     size_tx: mpsc::Sender<Result<CaptureInfo, String>>,
-    source_rx: mpsc::Receiver<NativeVideoSource>,
+    sink_rx: mpsc::Receiver<Box<dyn VideoSink>>,
     error_tx: tokio::sync::mpsc::UnboundedSender<String>,
 ) {
     // Sem fonte escolhida, usa a primeira tela.
@@ -442,7 +647,7 @@ fn capture_loop(
         }
     };
     let _ = size_tx.send(Ok(CaptureInfo { size: (dst_w, dst_h), encoded: encoder.is_some() }));
-    let Ok(source) = source_rx.recv() else { return };
+    let Ok(sink) = sink_rx.recv() else { return };
 
     let idle_resend = Duration::from_millis(500);
     let started = Instant::now();
@@ -454,11 +659,11 @@ fn capture_loop(
 
     while !stop.load(Ordering::Relaxed) {
         if encoder.is_some() {
-            if source.take_keyframe_request() {
+            if sink.take_keyframe_request() {
                 want_key = true;
             }
-            if let (Some(request), Some(encoder)) = (source.take_rate_control_request(), encoder.as_mut()) {
-                encoder.set_bitrate(request.target_bitrate_bps.min(u32::MAX as u64) as u32);
+            if let (Some(rate), Some(encoder)) = (sink.take_rate_control_request(), encoder.as_mut()) {
+                encoder.set_bitrate(rate.min(u32::MAX as u64) as u32);
             }
         }
         let wait = if want_key { 1 } else { interval.saturating_sub(last_sent.elapsed()).as_millis().max(1) as u32 };
@@ -475,9 +680,10 @@ fn capture_loop(
         } else if !want_key && last_sent.elapsed() < idle_resend {
             continue;
         }
-        if rpg.load(Ordering::Relaxed) {
-            // Modo RPG: o vídeo não é enviado (o áudio continua).
+        if rpg.load(Ordering::Relaxed) || !sink.has_receivers() {
+            // Modo RPG (ou P2P sem espectador): o vídeo não é enviado (o áudio continua).
             was_rpg = true;
+            want_key = false;
             last_sent = Instant::now();
             continue;
         }
@@ -504,7 +710,7 @@ fn capture_loop(
             match encoder.encode(&nv12, timestamp_us, force) {
                 Ok(frames) => {
                     for frame in frames {
-                        source.capture_encoded_frame(&EncodedVideoFrame {
+                        sink.send_encoded(&EncodedVideoFrame {
                             codec: EncodedVideoCodec::H264,
                             payload: &frame.data,
                             timestamp_us,
@@ -521,19 +727,7 @@ fn capture_loop(
             }
         } else {
             want_key = false;
-            let mut buffer = NV12Buffer::new(dst_w, dst_h);
-            {
-                let (y, uv) = buffer.data_mut();
-                let luma = (dst_w * dst_h) as usize;
-                y[..luma].copy_from_slice(&nv12[..luma]);
-                uv[..nv12.len() - luma].copy_from_slice(&nv12[luma..]);
-            }
-            source.capture_frame(&VideoFrame {
-                rotation: VideoRotation::VideoRotation0,
-                timestamp_us,
-                frame_metadata: None,
-                buffer,
-            });
+            sink.send_raw(&nv12, dst_w, dst_h, timestamp_us);
         }
         last_sent = Instant::now();
     }

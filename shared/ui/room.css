@@ -231,6 +231,13 @@
   color: var(--text-3);
 }
 
+.conn-mode {
+  margin: 0;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
 .btn-leave {
   width: 100%;
   background: transparent;

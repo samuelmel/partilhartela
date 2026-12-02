@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { RemoteTrackPublication, RoomEvent, Track, type Room } from 'livekit-client';
+import { P2pRoom } from './p2pRoom';
 
 // Modo RPG: o criador da sala escolhe uma imagem e quem assiste passa a ver só ela, ouvindo o
 // áudio da transmissão (para não tomar spoiler). O estado vem da metadata da sala, que só o
@@ -106,7 +107,7 @@ function enforce(room: Room, active: boolean): void {
   }
 }
 
-export function useRpgMode(room: Room | undefined, tokenServer: string, code: string): RpgState {
+export function useRpgMode(room: Room | P2pRoom | undefined, tokenServer: string, code: string): RpgState {
   const [version, setVersion] = useState<number>();
   const [imageUrl, setImageUrl] = useState<string>();
   const active = version !== undefined;
@@ -115,6 +116,12 @@ export function useRpgMode(room: Room | undefined, tokenServer: string, code: st
     if (!room) {
       setVersion(undefined);
       return;
+    }
+    // Em P2P o estado vem das mensagens `welcome.rpg` e `rpg` da sinalização, não da metadata.
+    if (room instanceof P2pRoom) {
+      const updateP2p = () => setVersion(room.getRpgVersion() ?? undefined);
+      updateP2p();
+      return room.subscribe(updateP2p);
     }
     const update = () => setVersion(readRpgVersion(room.metadata));
     update();
@@ -126,7 +133,8 @@ export function useRpgMode(room: Room | undefined, tokenServer: string, code: st
 
   // Telas publicadas depois (ou republicadas pelo desktop) também seguem o modo.
   useEffect(() => {
-    if (!room) return;
+    // Em P2P quem transmite desliga o próprio vídeo (ver P2pShareDock); aqui não há nada a assinar.
+    if (!room || room instanceof P2pRoom) return;
     const apply = () => enforce(room, active);
     apply();
     room.on(RoomEvent.TrackPublished, apply);

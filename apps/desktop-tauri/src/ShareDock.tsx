@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { Room } from 'livekit-client';
 import { AlertIcon, ScreenIcon, StopIcon, VolumeIcon, VolumeOffIcon } from '../../../shared/ui/icons';
+import { P2pRoom, type P2pIceServer, type P2pSender } from '../../../shared/ui/p2pRoom';
 import { qualities, qualityKeys, isQualityKey, type QualityKey } from '../../../shared/ui/qualities';
+import type { RoomLike } from '../../../shared/ui/roomState';
 import { announceScreenRepublish } from '../../../shared/ui/shareSounds';
 import { requestShareGrant } from './session';
 import { SourcePicker, type CaptureSource } from './SourcePicker';
@@ -12,6 +13,15 @@ type AudioMode = 'none' | 'system' | 'application' | 'system-excluding';
 type AudioProcess = { pid: number; name: string };
 type ShareState = 'idle' | 'starting' | 'live';
 type ShareEvent = { state: 'starting' | 'live' | 'stopped' | 'error'; message?: string };
+type ViewerStateEvent = { peerId: string; state: 'connected' | 'failed' | 'closed' };
+
+/** Transmissor P2P do app: o webview só repassa a negociação; o Rust mantém uma conexão por espectador. */
+const tauriSender: P2pSender = {
+  addViewer: (peerId: string, iceServers: P2pIceServer[]) => invoke<string>('p2p_add_viewer', { peerId, iceServers }),
+  acceptAnswer: (peerId: string, sdp: string) => invoke<void>('p2p_accept_answer', { peerId, sdp }),
+  removeViewer: (peerId: string) => invoke<void>('p2p_remove_viewer', { peerId }),
+  stop: () => invoke<void>('stop_share')
+};
 
 function errorText(error: unknown): string {
   return typeof error === 'string' ? error : error instanceof Error ? error.message : 'Não foi possível transmitir a tela.';
@@ -31,8 +41,10 @@ const modeHints = {
   detail: 'Texto e código: manda no máximo 15 quadros por segundo, mas cada quadro fica mais nítido. Bom para ler documentos, código e fichas; movimento rápido fica mais travado.'
 } as const;
 
-/** Controles da transmissão feita pelo Rust (captura + LiveKit nativos). */
-export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Element {
+/** Controles da transmissão feita pelo Rust (captura + LiveKit nativos, ou conexão direta P2P). */
+export function ShareDock({ room, code, rpgActive }: { room: RoomLike; code: string; rpgActive: boolean }): JSX.Element {
+  const p2pRoom = room instanceof P2pRoom ? room : undefined;
+  const lkRoom = room instanceof P2pRoom ? undefined : room;
   const [quality, setQuality] = useState<QualityKey>('1080p30');
   const [motion, setMotion] = useState(true);
   const [applying, setApplying] = useState(false);
@@ -45,6 +57,7 @@ export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Ele
   const [hasAudio, setHasAudio] = useState(false);
   const [notice, setNotice] = useState('');
   const busyRef = useRef(false);
+  const applyingRef = useRef(false);
   const [picker, setPicker] = useState<{ sources: CaptureSource[]; loading: boolean; error: string } | null>(null);
 
   useEffect(() => {
@@ -55,12 +68,31 @@ export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Ele
         setState('idle');
         setMuted(false);
         if (payload.state === 'error' && payload.message) setNotice(payload.message);
+        // Em P2P o Rust parou sozinho (erro de captura ou janela fechada): avisa a sala, a menos que seja uma troca.
+        if (p2pRoom && !busyRef.current && !applyingRef.current) void p2pRoom.endShare();
       }
     });
     return () => {
       void unlisten.then((off) => off());
     };
-  }, []);
+  }, [p2pRoom]);
+
+  // Espectador P2P que caiu ou fechou: o Rust já liberou a conexão; a sala esquece o peer.
+  useEffect(() => {
+    if (!p2pRoom) return;
+    const unlisten = listen<ViewerStateEvent>('p2p-viewer-state', ({ payload }) => {
+      if (payload.state === 'failed' || payload.state === 'closed') p2pRoom.dropViewer(payload.peerId);
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [p2pRoom]);
+
+  // Em P2P não há metadata do LiveKit: o Rust só sabe do Modo RPG por este comando (vídeo parado enquanto ativo).
+  useEffect(() => {
+    if (!p2pRoom || state !== 'live') return;
+    void invoke('p2p_set_rpg', { active: rpgActive }).catch((error: unknown) => setNotice(errorText(error)));
+  }, [p2pRoom, state, rpgActive]);
 
   async function loadProcesses(): Promise<void> {
     try {
@@ -101,15 +133,28 @@ export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Ele
     setNotice('');
     try {
       const preset = presetFor(overrides?.quality ?? quality, overrides?.motion ?? motion);
-      const grant = await requestShareGrant(code, room.localParticipant.name || 'Visitante', room.localParticipant.identity);
-      await invoke('start_share', {
-        url: grant.url,
-        token: grant.token,
-        quality: preset,
-        audio: audioMode,
-        audioPid: pid,
-        source: source.id
-      });
+      if (p2pRoom) {
+        // Conexão direta: sem token de transmissão. O Rust captura e codifica; o webview negocia com cada espectador.
+        const maxBitrate = Math.min(preset.bitrate, p2pRoom.limits.maxBitrate);
+        await invoke('p2p_start_share', {
+          quality: { ...preset, bitrate: maxBitrate },
+          audio: audioMode,
+          audioPid: pid,
+          source: source.id,
+          maxBitrate
+        });
+        p2pRoom.beginShare(tauriSender, { hasAudio: audioMode !== 'none' });
+      } else if (lkRoom) {
+        const grant = await requestShareGrant(code, lkRoom.localParticipant.name || 'Visitante', lkRoom.localParticipant.identity);
+        await invoke('start_share', {
+          url: grant.url,
+          token: grant.token,
+          quality: preset,
+          audio: audioMode,
+          audioPid: pid,
+          source: source.id
+        });
+      }
       lastSourceRef.current = source;
       setPicker(null);
       setHasAudio(audioMode !== 'none');
@@ -130,20 +175,27 @@ export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Ele
     const source = lastSourceRef.current;
     if (state !== 'live' || !source || applying || busyRef.current) return;
     setApplying(true);
+    applyingRef.current = true;
     setNotice('');
     try {
-      await announceScreenRepublish(room);
+      if (p2pRoom) {
+        await p2pRoom.endShare();
+      } else if (lkRoom) {
+        await announceScreenRepublish(lkRoom);
+      }
       await invoke('stop_share');
       await start(source, { quality: nextQuality, motion: nextMotion });
     } catch (error) {
       setNotice(errorText(error));
     } finally {
+      applyingRef.current = false;
       setApplying(false);
     }
   }
 
   async function stop(): Promise<void> {
     try {
+      if (p2pRoom) await p2pRoom.endShare();
       await invoke('stop_share');
     } catch (error) {
       setNotice(errorText(error));
@@ -153,6 +205,7 @@ export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Ele
   async function toggleMuted(): Promise<void> {
     try {
       await invoke('set_share_audio_muted', { muted: !muted });
+      p2pRoom?.setAudioMuted(!muted);
       setMuted(!muted);
     } catch (error) {
       setNotice(errorText(error));
@@ -279,6 +332,11 @@ export function ShareDock({ room, code }: { room: Room; code: string }): JSX.Ele
         </>
       )}
       <p className="dock-hint">{modeHints[motion ? 'motion' : 'detail']}</p>
+      {p2pRoom && (
+        <p className="dock-hint">
+          Conexão direta (P2P): a imagem é limitada a {(Math.min(qualities[quality].bitrate, p2pRoom.limits.maxBitrate) / 1_000_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} Mbps por espectador, para até {p2pRoom.limits.maxViewers} espectadores.
+        </p>
+      )}
       {picker && (
         <SourcePicker
           sources={picker.sources}

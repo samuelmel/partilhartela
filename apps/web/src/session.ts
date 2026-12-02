@@ -1,55 +1,45 @@
-import { Room } from 'livekit-client';
-import { describeConnectFailure } from '../../../shared/ui/roomState';
-import { attachShareSounds } from '../../../shared/ui/shareSounds';
+import { connectGrant, parseGrant, type RoomGrant } from '../../../shared/ui/connectRoom';
+import { RoomGoneError } from '../../../shared/ui/p2pRoom';
+import type { RoomLike } from '../../../shared/ui/roomState';
+
+export type { RoomGrant };
 
 export const tokenServer = import.meta.env.VITE_TOKEN_SERVER_URL ?? 'http://localhost:8787';
 // Página "latest" das Releases: o nome do .exe muda a cada versão, então não há link direto estável.
 export const downloadUrl = import.meta.env.VITE_DOWNLOAD_URL ?? 'https://github.com/samuelmel/partilhartela/releases/latest';
 
-/** `hostKey` só vem para quem criou a sala: autoriza o modo RPG. */
-export type RoomGrant = { code: string; roomName: string; token: string; livekitUrl: string; hostKey?: string };
-export type Session = { room: Room; code: string; hostKey?: string };
+export type Session = { room: RoomLike; code: string; hostKey?: string };
 
 /** `/rooms` cria a sala; `/rooms/:code/token` entra numa existente. Mesmas rotas do desktop. */
-export async function requestGrant(path: string, nickname: string): Promise<RoomGrant> {
+export async function requestGrant(path: string, nickname: string, livekitFailed = false): Promise<RoomGrant> {
   let response: Response;
   try {
     response = await fetch(`${tokenServer}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nickname })
+      body: JSON.stringify(livekitFailed ? { nickname, livekitFailed: true } : { nickname })
     });
   } catch {
     throw new Error('O servidor de salas não respondeu. Verifique sua internet; se ele estava parado, tente de novo em alguns segundos.');
   }
 
-  const data = await response.json().catch(() => null) as Partial<RoomGrant> & { error?: string } | null;
+  const data = await response.json().catch(() => null) as Record<string, unknown> | null;
+  if (response.status === 404) {
+    throw new RoomGoneError('Essa sala não existe mais. Confira o código com quem te convidou.');
+  }
   if (response.status === 429) {
     throw new Error('Muitas tentativas em pouco tempo. Espere um minuto e tente de novo.');
   }
-  if (!response.ok || !data?.token || !data.livekitUrl || !data.code) {
-    throw new Error(data?.error ?? 'O servidor de salas recusou o pedido. Tente de novo.');
+  const grant = response.ok ? parseGrant(data, nickname) : undefined;
+  if (!grant) {
+    throw new Error(typeof data?.error === 'string' ? data.error : 'O servidor de salas recusou o pedido. Tente de novo.');
   }
-  return { code: data.code, roomName: data.roomName ?? '', token: data.token, livekitUrl: data.livekitUrl, hostKey: data.hostKey };
+  return grant;
 }
 
-export async function connectRoom(grant: RoomGrant): Promise<Room> {
-  const room = new Room({
-    adaptiveStream: true,
-    dynacast: true,
-    publishDefaults: { simulcast: false, videoCodec: 'h264' }
-  });
-  try {
-    await room.connect(grant.livekitUrl, grant.token, { autoSubscribe: true });
-    // Depois do connect: transmissões que já estavam na sala não tocam aviso.
-    attachShareSounds(room);
-    return room;
-  } catch (error) {
-    // Registra o erro original e o endereço (sem o token) que a mensagem amigável esconde.
-    console.warn('[PartilharTela] Falha ao conectar no LiveKit:', grant.livekitUrl, error);
-    await room.disconnect();
-    throw new Error(await describeConnectFailure(error, grant.livekitUrl, grant.token));
-  }
+/** Conecta pelo modo que o servidor escolheu (LiveKit ou conexão direta P2P). */
+export function connectRoom(grant: RoomGrant): Promise<RoomLike> {
+  return connectGrant(grant, (livekitFailed) => requestGrant(`/rooms/${grant.code}/token`, grant.nickname, livekitFailed));
 }
 
 const nicknameKey = 'partilhartela.nickname';

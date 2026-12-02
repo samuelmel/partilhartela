@@ -1,5 +1,6 @@
 mod auth;
 mod media;
+mod p2p;
 mod share;
 mod sources;
 
@@ -27,6 +28,11 @@ pub fn run() {
             share::start_share,
             share::stop_share,
             share::set_share_audio_muted,
+            share::p2p_start_share,
+            share::p2p_set_rpg,
+            p2p::p2p_add_viewer,
+            p2p::p2p_accept_answer,
+            p2p::p2p_remove_viewer,
             sources::list_sources,
             sources::list_audio_processes,
             auth::authorize_discord,

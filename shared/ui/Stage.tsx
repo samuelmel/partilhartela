@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
-import type { LocalVideoTrack, RemoteAudioTrack, RemoteVideoTrack } from 'livekit-client';
-import type { StreamItem } from './roomState';
+import type { MediaSource, StreamItem } from './roomState';
 import type { RpgState } from './rpgMode';
 import { leaveFullscreen, useFullscreen } from './useFullscreen';
 import { canSetElementVolume, readStoredVolume, storeVolume, VolumeControl, type ListenerLevel } from './VolumeControl';
@@ -13,7 +12,7 @@ type StageItem = {
   name: string;
   avatarUrl?: string;
   local: boolean;
-  track: RemoteVideoTrack | LocalVideoTrack;
+  track: MediaSource;
 };
 
 const localId = 'local-preview';
@@ -35,8 +34,8 @@ export function Stage({
   names = {}
 }: {
   streams: StreamItem[];
-  audio: Record<string, RemoteAudioTrack>;
-  local?: { track: LocalVideoTrack; name: string };
+  audio: Record<string, MediaSource>;
+  local?: { track: MediaSource; name: string };
   empty: ReactNode;
   overlayExtra?: ReactNode;
   rpg?: RpgState;
@@ -245,14 +244,14 @@ export function Stage({
 
       <div className="audio-sink" aria-hidden="true">
         {Object.entries(audio).map(([identity, track]) => (
-          <RemoteAudioPlayer key={`${identity}-${track.sid}`} track={track} level={levelOf(identity)} />
+          <RemoteAudioPlayer key={`${identity}-${track.key}`} track={track} level={levelOf(identity)} />
         ))}
       </div>
     </section>
   );
 }
 
-function ThumbVideo({ track }: { track: RemoteVideoTrack | LocalVideoTrack }): JSX.Element {
+function ThumbVideo({ track }: { track: MediaSource }): JSX.Element {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const element = ref.current;
@@ -265,7 +264,7 @@ function ThumbVideo({ track }: { track: RemoteVideoTrack | LocalVideoTrack }): J
   return <video ref={ref} autoPlay playsInline muted />;
 }
 
-function RemoteAudioPlayer({ track, level }: { track: RemoteAudioTrack; level: ListenerLevel }): JSX.Element {
+function RemoteAudioPlayer({ track, level }: { track: MediaSource; level: ListenerLevel }): JSX.Element {
   const ref = useRef<HTMLAudioElement>(null);
 
   useEffect(() => {

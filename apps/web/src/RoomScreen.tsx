@@ -2,6 +2,7 @@ import { useState, type JSX } from 'react';
 import { ConnectionState } from 'livekit-client';
 import { AlertIcon, BrandMark, DownloadIcon, LeaveIcon, ScreenIcon, UsersIcon } from '../../../shared/ui/icons';
 import { ConfirmDialog } from '../../../shared/ui/ConfirmDialog';
+import { P2pRoom } from '../../../shared/ui/p2pRoom';
 import { RoomSidebar } from '../../../shared/ui/RoomSidebar';
 import { RpgControl } from '../../../shared/ui/RpgControl';
 import { useRpgMode } from '../../../shared/ui/rpgMode';
@@ -9,6 +10,7 @@ import { Stage } from '../../../shared/ui/Stage';
 import { useAudioPlayback, useConnectionState, useRoomSnapshot } from '../../../shared/ui/roomState';
 import type { CaptureSupport } from './capture';
 import { downloadUrl, inviteLink, tokenServer, type Session } from './session';
+import { P2pShareDock } from './P2pShareDock';
 import { ShareDock } from './ShareDock';
 
 async function copyInvite(code: string): Promise<void> {
@@ -30,6 +32,7 @@ export function RoomScreen({
   onLeave: () => void | Promise<void>;
 }): JSX.Element {
   const { room, code, hostKey } = session;
+  const p2p = room instanceof P2pRoom;
   const snapshot = useRoomSnapshot(room);
   const rpg = useRpgMode(room, tokenServer, code);
   const names = Object.fromEntries(snapshot.members.map((member) => [member.identity, member.name]));
@@ -67,6 +70,7 @@ export function RoomScreen({
         code={code}
         members={snapshot.members}
         connection={connection}
+        p2p={p2p}
         copyLabel="Copiar link de convite"
         onCopy={() => copyInvite(code)}
         onLeave={() => setLeaveConfirmOpen(true)}
@@ -110,6 +114,9 @@ export function RoomScreen({
           {reconnecting && (
             <p className="notice notice-warn" role="status"><span className="spinner" aria-hidden="true" />Conexão instável. Reconectando à sala…</p>
           )}
+          {snapshot.issues.map((issue) => (
+            <p key={issue} className="notice notice-warn" role="status"><AlertIcon size={18} /><span>{issue}</span></p>
+          ))}
           {playback.blocked && Object.keys(snapshot.audio).length > 0 && (
             <p className="notice" role="status">
               <AlertIcon size={18} />
@@ -138,7 +145,9 @@ export function RoomScreen({
           }
         />
 
-        <ShareDock room={room} local={snapshot.local} support={support} />
+        {room instanceof P2pRoom
+          ? <P2pShareDock room={room} local={snapshot.local} support={support} rpgActive={rpg.active} />
+          : <ShareDock room={room} local={snapshot.local} support={support} />}
       </main>
 
       <ConfirmDialog

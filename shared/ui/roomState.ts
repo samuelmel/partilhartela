@@ -1,4 +1,7 @@
 import { useEffect, useState } from 'react';
+import type { LocalShare, MediaSource, Member, RoomSnapshot, StreamItem } from './roomTypes';
+import { emptySnapshot } from './roomTypes';
+import { P2pRoom } from './p2pRoom';
 import {
   ConnectionError,
   ConnectionErrorReason,
@@ -14,32 +17,26 @@ import {
 // Estado da sala lido sempre do SDK: a UI não guarda cópias próprias de tracks,
 // então não sobram tiles fantasmas nem áudio de quem já saiu.
 
-/** `avatarUrl` vem da metadata do token quando o participante entrou com o Discord. */
-export type StreamItem = {
-  id: string;
-  identity: string;
-  name: string;
-  avatarUrl?: string;
-  track: RemoteVideoTrack;
-  /** Transmissão da própria pessoa vinda do app nativo (Rust): mostrada como "Sua tela", sem áudio. */
-  own?: boolean;
-};
-export type Member = { identity: string; name: string; avatarUrl?: string; isLocal: boolean; sharing: boolean };
-export type LocalShare = { video?: LocalVideoTrack; hasAudio: boolean; audioMuted: boolean };
-export type RoomSnapshot = {
-  streams: StreamItem[];
-  /** Áudio da tela compartilhada (ScreenShareAudio), por identity do apresentador. */
-  audio: Record<string, RemoteAudioTrack>;
-  members: Member[];
-  local: LocalShare;
-};
+export type { LocalShare, MediaSource, Member, RoomSnapshot, StreamItem } from './roomTypes';
+export { emptySnapshot } from './roomTypes';
 
-export const emptySnapshot: RoomSnapshot = {
-  streams: [],
-  audio: {},
-  members: [],
-  local: { hasAudio: false, audioMuted: false }
-};
+/** A sala pode ser do LiveKit ou em conexão direta (P2P); a interface é a mesma. */
+export type RoomLike = Room | P2pRoom;
+
+const sources = new WeakMap<object, MediaSource>();
+let sourceCounter = 0;
+
+/** Adapta uma track do LiveKit à interface comum (a mesma instância por track, para o attach não repetir). */
+function sourceOf(track: RemoteVideoTrack | RemoteAudioTrack | LocalVideoTrack): MediaSource {
+  let source = sources.get(track);
+  if (!source) {
+    sourceCounter += 1;
+    const key = track.sid ?? `lk-${sourceCounter}`;
+    source = { key, attach: (element) => track.attach(element), detach: (element) => track.detach(element) };
+    sources.set(track, source);
+  }
+  return source;
+}
 
 function displayName(participant: { name?: string }): string {
   return participant.name?.trim() || 'Visitante';
@@ -78,7 +75,7 @@ export function logicalIdentity(participant: { identity: string; metadata?: stri
 
 export function readRoomSnapshot(room: Room): RoomSnapshot {
   const streams: StreamItem[] = [];
-  const audio: Record<string, RemoteAudioTrack> = {};
+  const audio: Record<string, MediaSource> = {};
   const local = room.localParticipant;
   const localScreen = local.getTrackPublication(Track.Source.ScreenShare);
   const localAudio = local.getTrackPublication(Track.Source.ScreenShareAudio);
@@ -103,7 +100,7 @@ export function readRoomSnapshot(room: Room): RoomSnapshot {
         // Nunca assina o próprio áudio: tocaria o som da pessoa com atraso.
         if (sound && (sound.isSubscribed || sound.isDesired)) sound.setSubscribed(false);
       } else if (sound?.track instanceof RemoteAudioTrack) {
-        audio[owner] = sound.track;
+        audio[owner] = sourceOf(sound.track);
       }
       if (screen?.track instanceof RemoteVideoTrack) {
         streams.push({
@@ -111,7 +108,7 @@ export function readRoomSnapshot(room: Room): RoomSnapshot {
           identity: owner,
           name: isOwn ? 'Sua tela' : ownerName,
           avatarUrl: avatarUrlOf(isOwn ? local : room.remoteParticipants.get(owner) ?? participant),
-          track: screen.track,
+          track: sourceOf(screen.track),
           own: isOwn
         });
       }
@@ -128,11 +125,11 @@ export function readRoomSnapshot(room: Room): RoomSnapshot {
         identity: participant.identity,
         name: displayName(participant),
         avatarUrl: avatarUrlOf(participant),
-        track: screen.track
+        track: sourceOf(screen.track)
       });
     }
     if (sound?.track instanceof RemoteAudioTrack) {
-      audio[participant.identity] = sound.track;
+      audio[participant.identity] = sourceOf(sound.track);
     }
     members.push({
       identity: participant.identity,
@@ -152,7 +149,8 @@ export function readRoomSnapshot(room: Room): RoomSnapshot {
     streams,
     audio,
     members,
-    local: { video: localVideo, hasAudio: Boolean(localAudio?.track), audioMuted: localAudio?.isMuted ?? false }
+    issues: [],
+    local: { video: localVideo ? sourceOf(localVideo) : undefined, hasAudio: Boolean(localAudio?.track), audioMuted: localAudio?.isMuted ?? false }
   };
 }
 
@@ -173,13 +171,18 @@ const snapshotEvents = [
   RoomEvent.LocalTrackUnpublished
 ] as const;
 
-export function useRoomSnapshot(room: Room | undefined): RoomSnapshot {
+export function useRoomSnapshot(room: RoomLike | undefined): RoomSnapshot {
   const [snapshot, setSnapshot] = useState<RoomSnapshot>(emptySnapshot);
 
   useEffect(() => {
     if (!room) {
       setSnapshot(emptySnapshot);
       return;
+    }
+    if (room instanceof P2pRoom) {
+      const update = () => setSnapshot(room.getSnapshot());
+      update();
+      return room.subscribe(update);
     }
     const update = () => setSnapshot(readRoomSnapshot(room));
     update();
@@ -192,12 +195,30 @@ export function useRoomSnapshot(room: Room | undefined): RoomSnapshot {
   return snapshot;
 }
 
-export function useConnectionState(room: Room | undefined): ConnectionState {
-  const [state, setState] = useState<ConnectionState>(room?.state ?? ConnectionState.Disconnected);
+function p2pToConnectionState(state: ReturnType<P2pRoom['getConnectionState']>): ConnectionState {
+  switch (state) {
+    case 'connected':
+      return ConnectionState.Connected;
+    case 'connecting':
+      return ConnectionState.Connecting;
+    case 'reconnecting':
+      return ConnectionState.Reconnecting;
+    default:
+      return ConnectionState.Disconnected;
+  }
+}
+
+export function useConnectionState(room: RoomLike | undefined): ConnectionState {
+  const read = (target: RoomLike | undefined): ConnectionState =>
+    target instanceof P2pRoom ? p2pToConnectionState(target.getConnectionState()) : target?.state ?? ConnectionState.Disconnected;
+  const [state, setState] = useState<ConnectionState>(read(room));
 
   useEffect(() => {
     if (!room) return;
-    setState(room.state);
+    setState(read(room));
+    if (room instanceof P2pRoom) {
+      return room.subscribe(() => setState(read(room)));
+    }
     const update = (next: ConnectionState) => setState(next);
     room.on(RoomEvent.ConnectionStateChanged, update);
     return () => {
@@ -208,12 +229,17 @@ export function useConnectionState(room: Room | undefined): ConnectionState {
   return state;
 }
 
-/** Navegadores bloqueiam áudio sem interação; `blocked` vem do próprio SDK. */
-export function useAudioPlayback(room: Room | undefined): { blocked: boolean; start: () => Promise<void> } {
+/** Navegadores bloqueiam áudio sem interação; `blocked` vem da própria fonte (SDK ou elemento de áudio). */
+export function useAudioPlayback(room: RoomLike | undefined): { blocked: boolean; start: () => Promise<void> } {
   const [blocked, setBlocked] = useState(false);
 
   useEffect(() => {
     if (!room) return;
+    if (room instanceof P2pRoom) {
+      const update = () => setBlocked(room.isAudioBlocked());
+      update();
+      return room.subscribe(update);
+    }
     const update = () => setBlocked(!room.canPlaybackAudio);
     update();
     room.on(RoomEvent.AudioPlaybackStatusChanged, update);
@@ -225,6 +251,11 @@ export function useAudioPlayback(room: Room | undefined): { blocked: boolean; st
   return {
     blocked,
     start: async () => {
+      if (room instanceof P2pRoom) {
+        await room.startAudio();
+        setBlocked(room.isAudioBlocked());
+        return;
+      }
       await room?.startAudio();
       setBlocked(!(room?.canPlaybackAudio ?? true));
     }
@@ -252,11 +283,13 @@ export function describeConnectError(error: unknown): string {
   return 'Não foi possível conectar ao servidor de mídia. Verifique sua internet e tente de novo.';
 }
 
+export type ConnectDiagnosis = { message: string; quota: boolean };
+
 /**
- * Como `describeConnectError`, mas pergunta ao LiveKit o motivo da recusa: o SDK troca o HTTP 429
- * (cota de minutos esgotada) por um erro genérico de conexão, que pareceria problema de internet.
+ * Pergunta ao LiveKit o motivo da recusa: o SDK troca o HTTP 429 (cota de minutos esgotada) por um
+ * erro genérico de conexão, que pareceria problema de internet. `quota` liga o modo P2P de reserva.
  */
-export async function describeConnectFailure(error: unknown, livekitUrl: string, token: string): Promise<string> {
+export async function diagnoseConnectFailure(error: unknown, livekitUrl: string, token: string): Promise<ConnectDiagnosis> {
   try {
     const base = livekitUrl.replace(/^ws/, 'http').replace(/\/+$/, '');
     const response = await fetch(`${base}/rtc/v1/validate`, {
@@ -264,12 +297,16 @@ export async function describeConnectFailure(error: unknown, livekitUrl: string,
       signal: AbortSignal.timeout(5000)
     });
     if (response.status === 429) {
-      return 'O limite de uso do servidor de mídia acabou. Avise quem administra o PartilharTela.';
+      return { message: 'O limite de uso do servidor de mídia acabou. Avise quem administra o PartilharTela.', quota: true };
     }
   } catch {
     // Sem resposta do LiveKit: fica a mensagem geral.
   }
-  return describeConnectError(error);
+  return { message: describeConnectError(error), quota: false };
+}
+
+export async function describeConnectFailure(error: unknown, livekitUrl: string, token: string): Promise<string> {
+  return (await diagnoseConnectFailure(error, livekitUrl, token)).message;
 }
 
 export type ConnectionTone = 'ok' | 'warn' | 'off';

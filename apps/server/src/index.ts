@@ -17,6 +17,7 @@ import {
   type DiscordProfile
 } from './discord.js';
 import { joinPageCsp, renderJoinPage } from './joinPage.js';
+import { broadcastRpg, buildP2pInfo, configureP2p, dropRoom, isP2pRoom, registerSignal, resolveRoomMode } from './p2p.js';
 
 const app = Fastify({ logger: true });
 const port = Number(process.env.PORT ?? process.env.SERVER_PORT ?? 8787);
@@ -39,7 +40,10 @@ type RpgImage = { data: Buffer; type: string; version: number };
 const rpgImages = new Map<string, { rpg?: RpgImage; version: number }>();
 // Código expirado pode ser sorteado de novo: a imagem antiga não pode ir para a sala nova.
 store.onRoomsDeleted((codes) => {
-  for (const code of codes) rpgImages.delete(code);
+  for (const code of codes) {
+    rpgImages.delete(code);
+    dropRoom(code);
+  }
 });
 // A metadata da sala no LiveKit avisa todos os participantes (e quem entra depois) do modo RPG.
 const roomService = new RoomServiceClient(livekitUrl.replace(/^ws/, 'http'), apiKey, apiSecret);
@@ -75,7 +79,16 @@ function matchesImageType(data: Buffer, type: string): boolean {
 }
 
 async function publishRpgState(room: store.RoomRow, rpg: RpgImage | undefined): Promise<void> {
+  const state = rpg ? { version: rpg.version } : null;
+  // Os sockets de sinalização P2P sempre são avisados.
+  broadcastRpg(room.code, state);
   const metadata = JSON.stringify({ rpg: rpg ? { version: rpg.version } : null });
+  if (isP2pRoom(room.code)) {
+    // A sala virou P2P, mas quem entrou antes da cota acabar pode seguir no LiveKit: tenta avisá-los também,
+    // sem falhar o pedido (sem cota ou sem sala no LiveKit, a chamada só é recusada).
+    await roomService.updateRoomMetadata(room.room_name, metadata).catch(() => undefined);
+    return;
+  }
   await roomService.updateRoomMetadata(room.room_name, metadata);
 }
 
@@ -130,8 +143,10 @@ async function issueGrant(
   nickname: unknown,
   user: store.UserRow | null,
   hostKey?: string,
-  share?: { base?: unknown }
+  share?: { base?: unknown },
+  livekitFailed = false
 ) {
+  const mode = await resolveRoomMode(room.code, livekitFailed);
   // Com login, a identity é o id do Discord e o avatar vai na metadata do participante.
   const profile: DiscordProfile | undefined = user ? toProfile(user) : undefined;
   // Com login o app nativo publica com `base` = id do Discord; sem login, usa a identity
@@ -145,9 +160,10 @@ async function issueGrant(
     ...(profile ? { discord: { id: profile.id, avatarUrl: profile.avatarUrl } } : {}),
     ...(shareBase === undefined ? {} : { shareOf: shareBase })
   };
+  const displayName = profile?.name ?? normalizeNickname(nickname);
   const token = new AccessToken(apiKey, apiSecret, {
     identity,
-    name: profile?.name ?? normalizeNickname(nickname),
+    name: displayName,
     metadata: Object.keys(metadata).length > 0 ? JSON.stringify(metadata) : undefined,
     ttl: '15m'
   });
@@ -166,6 +182,8 @@ async function issueGrant(
     identity,
     token: await token.toJwt(),
     livekitUrl,
+    mode,
+    p2p: buildP2pInfo(room.code, { identity, name: displayName, avatarUrl: profile?.avatarUrl }),
     // Só quem cria recebe: é o que autoriza ligar/desligar o modo RPG.
     ...(hostKey ? { hostKey } : {}),
     expiresIn: 15 * 60
@@ -180,6 +198,18 @@ await app.register(cors, {
 });
 app.addContentTypeParser(rpgImageTypes, { parseAs: 'buffer', bodyLimit: RPG_IMAGE_LIMIT }, (_request, body, done) => done(null, body));
 await app.register(rateLimit, { max: 30, timeWindow: '1 minute' });
+configureP2p({
+  livekitUrl,
+  apiKey,
+  apiSecret,
+  publicBaseUrl,
+  roomExists: (code) => store.findRoomByCode(code) !== undefined,
+  getRpg: (code) => {
+    const rpg = rpgImages.get(code)?.rpg;
+    return rpg ? { version: rpg.version } : null;
+  }
+});
+await registerSignal(app);
 
 app.get('/health', { config: { rateLimit: false } }, async () => ({
   ok: true,
@@ -205,7 +235,7 @@ app.post<{ Body: { nickname?: string } }>('/rooms', async (request, reply) => {
   }
 });
 
-app.post<{ Params: { code: string }; Body: { nickname?: string; share?: boolean; shareOf?: string } }>('/rooms/:code/token', async (request, reply) => {
+app.post<{ Params: { code: string }; Body: { nickname?: string; share?: boolean; shareOf?: string; livekitFailed?: boolean } }>('/rooms/:code/token', async (request, reply) => {
   const code = request.params.code.toUpperCase();
   if (!isValidRoomCode(code)) {
     return reply.code(400).send({ error: 'Código de sala inválido. Use 6 caracteres alfanuméricos (ex: ABC123).' });
@@ -218,7 +248,7 @@ app.post<{ Params: { code: string }; Body: { nickname?: string; share?: boolean;
   }
   try {
     const share = request.body?.share === true ? { base: request.body?.shareOf } : undefined;
-    return reply.send(await issueGrant(room, request.body?.nickname, user, undefined, share));
+    return reply.send(await issueGrant(room, request.body?.nickname, user, undefined, share, request.body?.livekitFailed === true));
   } catch (error) {
     app.log.error({ err: error }, 'Erro ao gerar token');
     return reply.code(500).send({ error: 'Erro interno do servidor. Tente novamente.' });
@@ -433,6 +463,8 @@ app.delete<{ Params: ChannelParams }>('/internal/channels/:guildId/:channelId/ro
   const room = store.findChannelRoom(request.params.guildId, request.params.channelId);
   if (!room) return reply.send({ ended: false });
   store.deleteRoom(room.code);
+  rpgImages.delete(room.code);
+  dropRoom(room.code);
   roomService.deleteRoom(room.room_name).catch(() => undefined);
   return reply.send({ ended: true, ...channelRoomView(room) });
 });

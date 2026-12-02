@@ -3,6 +3,7 @@ import { ConnectionState } from 'livekit-client';
 import { AlertIcon, BrandMark, LeaveIcon, ScreenIcon, UsersIcon } from '../../../shared/ui/icons';
 import { RpgControl } from '../../../shared/ui/RpgControl';
 import { ConfirmDialog } from '../../../shared/ui/ConfirmDialog';
+import { P2pRoom } from '../../../shared/ui/p2pRoom';
 import { RoomSidebar } from '../../../shared/ui/RoomSidebar';
 import { useRpgMode } from '../../../shared/ui/rpgMode';
 import { Stage } from '../../../shared/ui/Stage';
@@ -19,6 +20,7 @@ export function RoomScreen({
   onLeave: () => void | Promise<void>;
 }): JSX.Element {
   const { room, code, hostKey } = session;
+  const p2p = room instanceof P2pRoom;
   const snapshot = useRoomSnapshot(room);
   const rpg = useRpgMode(room, tokenServer, code);
   const names = Object.fromEntries(snapshot.members.map((member) => [member.identity, member.name]));
@@ -55,6 +57,7 @@ export function RoomScreen({
         code={code}
         members={snapshot.members}
         connection={connection}
+        p2p={p2p}
         copyLabel="Copiar convite"
         onCopy={() => copyText(inviteText(code))}
         onLeave={() => setLeaveConfirmOpen(true)}
@@ -96,6 +99,9 @@ export function RoomScreen({
           {reconnecting && (
             <p className="notice notice-warn" role="status"><span className="spinner" aria-hidden="true" />Conexão instável. Reconectando à sala…</p>
           )}
+          {snapshot.issues.map((issue) => (
+            <p key={issue} className="notice notice-warn" role="status"><AlertIcon size={18} /><span>{issue}</span></p>
+          ))}
           {playback.blocked && Object.keys(snapshot.audio).length > 0 && (
             <p className="notice" role="status">
               <AlertIcon size={18} />
@@ -115,11 +121,15 @@ export function RoomScreen({
             <div className="stage-empty">
               <ScreenIcon size={36} />
               <h2>Ninguém está transmitindo</h2>
-              <p>Quando alguém começar a transmitir na sala <strong>{code}</strong>, a tela aparece aqui.</p>
+              <p>
+                {p2p && snapshot.members.some((member) => member.isLocal && member.sharing)
+                  ? <>Você está transmitindo. Sua tela não é mostrada aqui na conexão direta; quem está na sala <strong>{code}</strong> já vê.</>
+                  : <>Quando alguém começar a transmitir na sala <strong>{code}</strong>, a tela aparece aqui.</>}
+              </p>
             </div>
           }
         />
-        <ShareDock room={room} code={code} />
+        <ShareDock room={room} code={code} rpgActive={rpg.active} />
       </main>
 
       <ConfirmDialog

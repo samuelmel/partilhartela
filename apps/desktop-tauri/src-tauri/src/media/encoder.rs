@@ -18,7 +18,8 @@ pub struct EncodedFrame {
 }
 
 pub struct Encoder {
-    transform: IMFTransform,
+    /// `ManuallyDrop`: precisa ser solto antes do `MFShutdown`/`CoUninitialize` (ver `Drop`).
+    transform: ManuallyDrop<IMFTransform>,
     codec: Option<ICodecAPI>,
     provides_samples: bool,
     output_size: u32,
@@ -131,7 +132,7 @@ impl Encoder {
             .unwrap_or_default();
 
         let encoder = Self {
-            transform,
+            transform: ManuallyDrop::new(transform),
             codec,
             provides_samples,
             output_size: info.cbSize.max(4 * 1024 * 1024),
@@ -284,6 +285,10 @@ impl Drop for Encoder {
         unsafe {
             self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0).ok();
             self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0).ok();
+            // Os objetos COM têm que ser soltos antes de desligar o Media Foundation e o COM; os campos
+            // só caem depois deste corpo, o que causava falha de segmentação ao encerrar.
+            self.codec = None;
+            ManuallyDrop::drop(&mut self.transform);
             MFShutdown().ok();
         }
         if self.com_initialized {

@@ -39,6 +39,7 @@ export function RoomSidebar({
   onLeave,
   open,
   onClose,
+  p2p = false,
   children
 }: {
   code: string;
@@ -50,6 +51,8 @@ export function RoomSidebar({
   onLeave: () => void;
   open: boolean;
   onClose: () => void;
+  /** Sala em conexão direta (reserva quando o LiveKit está sem cota). */
+  p2p?: boolean;
   children?: ReactNode;
 }): JSX.Element {
   const [copyState, setCopyState] = useState<{ ok: boolean; text: string }>();
@@ -110,6 +113,11 @@ export function RoomSidebar({
             <span>Sala {code}</span>
           </span>
         </div>
+        {p2p && (
+          <p className="conn-mode" title="Sem servidor de mídia: quem transmite envia a tela direto para cada pessoa.">
+            Conexão direta (P2P)
+          </p>
+        )}
         <button type="button" className="btn btn-leave" onClick={onLeave}>
           <LeaveIcon size={18} />
           Sair da sala

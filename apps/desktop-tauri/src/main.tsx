@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { createRoot } from 'react-dom/client';
 import { DisconnectReason, RoomEvent } from 'livekit-client';
+import { P2pRoom } from '../../../shared/ui/p2pRoom';
 import { leaveFullscreen } from '../../../shared/ui/useFullscreen';
 import { ConfirmDialog } from '../../../shared/ui/ConfirmDialog';
 import { useDiscordSession } from './discordSession';
@@ -76,10 +77,25 @@ function App(): JSX.Element {
     };
     // Fechar a janela sai da sala na hora, sem deixar participante fantasma até o timeout.
     const onPageHide = () => void room.disconnect();
-    room.on(RoomEvent.Disconnected, onDisconnected);
+    const onP2pClosed = (reason: 'client' | 'lost', message?: string) => {
+      if (reason === 'client') return;
+      // A sala P2P caiu de vez: a transmissão nativa não tem mais para quem mandar.
+      void invoke('stop_share').catch(() => undefined);
+      void leaveFullscreen();
+      setHomeCode(code);
+      setHomeError(message ?? lostConnectionMessage(undefined, code));
+      setSession(undefined);
+    };
+    let stopListening: () => void;
+    if (room instanceof P2pRoom) {
+      stopListening = room.onClosed(onP2pClosed);
+    } else {
+      room.on(RoomEvent.Disconnected, onDisconnected);
+      stopListening = () => room.off(RoomEvent.Disconnected, onDisconnected);
+    }
     window.addEventListener('pagehide', onPageHide);
     return () => {
-      room.off(RoomEvent.Disconnected, onDisconnected);
+      stopListening();
       window.removeEventListener('pagehide', onPageHide);
     };
   }, [session]);

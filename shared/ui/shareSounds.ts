@@ -1,5 +1,6 @@
 import { RoomEvent, Track, type Participant, type Room, type TrackPublication } from 'livekit-client';
 import { logicalIdentity } from './roomState';
+import type { P2pRoom } from './p2pRoom';
 
 type ShareSound = 'start' | 'stop';
 
@@ -174,4 +175,39 @@ export function attachShareSounds(room: Room): () => void {
   };
   room.on(RoomEvent.Disconnected, detach);
   return detach;
+}
+
+/**
+ * Avisos de início/fim de transmissão na sala P2P. O "parou" espera um instante: quem troca de
+ * qualidade republica a transmissão (para e começa de novo) e não deve tocar nada.
+ */
+export function attachP2pShareSounds(room: P2pRoom): () => void {
+  const pendingStops = new Map<string, number>();
+  const off = room.onShareEvent(({ kind, identity }) => {
+    const pending = pendingStops.get(identity);
+    if (kind === 'start') {
+      if (pending !== undefined) {
+        window.clearTimeout(pending);
+        pendingStops.delete(identity);
+        return;
+      }
+      void playShareSound('start');
+    } else if (pending === undefined) {
+      pendingStops.set(identity, window.setTimeout(() => {
+        pendingStops.delete(identity);
+        void playShareSound('stop');
+      }, republishWindowMs));
+    }
+  });
+  const offClosed = room.onClosed(() => {
+    off();
+    offClosed();
+    pendingStops.forEach((timer) => window.clearTimeout(timer));
+    pendingStops.clear();
+  });
+  return () => {
+    off();
+    offClosed();
+    pendingStops.forEach((timer) => window.clearTimeout(timer));
+  };
 }

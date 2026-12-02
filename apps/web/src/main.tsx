@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import { DisconnectReason, RoomEvent } from 'livekit-client';
+import { P2pRoom } from '../../../shared/ui/p2pRoom';
 import { leaveFullscreen } from '../../../shared/ui/useFullscreen';
 import { detectCaptureSupport } from './capture';
 import { Home } from './Home';
@@ -41,10 +42,23 @@ function App(): JSX.Element {
     };
     // Fechar a aba sai da sala na hora, sem deixar participante fantasma até o timeout.
     const onPageHide = () => void room.disconnect();
-    room.on(RoomEvent.Disconnected, onDisconnected);
+    const onP2pClosed = (reason: 'client' | 'lost', message?: string) => {
+      if (reason === 'client') return;
+      void leaveFullscreen();
+      setHomeCode(code);
+      setHomeError(message ?? lostConnectionMessage(undefined, code));
+      setSession(undefined);
+    };
+    let stopListening: () => void;
+    if (room instanceof P2pRoom) {
+      stopListening = room.onClosed(onP2pClosed);
+    } else {
+      room.on(RoomEvent.Disconnected, onDisconnected);
+      stopListening = () => room.off(RoomEvent.Disconnected, onDisconnected);
+    }
     window.addEventListener('pagehide', onPageHide);
     return () => {
-      room.off(RoomEvent.Disconnected, onDisconnected);
+      stopListening();
       window.removeEventListener('pagehide', onPageHide);
     };
   }, [session]);
