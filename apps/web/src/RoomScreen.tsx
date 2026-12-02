@@ -72,6 +72,7 @@ export function RoomScreen({
         members={snapshot.members}
         connection={connection}
         p2p={p2p}
+        p2pMaxViewers={room instanceof P2pRoom ? room.limits.maxViewers : undefined}
         copyLabel="Copiar link de convite"
         onCopy={() => copyInvite(code)}
         onLeave={() => setLeaveConfirmOpen(true)}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import type { ConnectionState } from 'livekit-client';
 import { describeConnection, type Member } from './roomState';
 import { Avatar } from './Avatar';
-import { CheckIcon, CloseIcon, CopyIcon, LeaveIcon, ScreenIcon } from './icons';
+import { AlertIcon, CheckIcon, CloseIcon, CopyIcon, LeaveIcon, ScreenIcon } from './icons';
 
 export function RoomCode({ code }: { code: string }): JSX.Element {
   return (
@@ -30,6 +30,35 @@ function MemberRow({ member }: { member: Member }): JSX.Element {
   );
 }
 
+/** Aviso de que a sala está em conexão direta, com o que muda em relação ao modo normal. */
+function P2pNotice({ maxViewers }: { maxViewers: number }): JSX.Element {
+  return (
+    <details className="p2p-notice">
+      <summary>
+        <AlertIcon size={16} />
+        <span className="p2p-notice-title">
+          <strong>Você está usando o P2P</strong>
+          <span>Conexão direta · clique para saber o que muda</span>
+        </span>
+      </summary>
+      <div className="p2p-notice-body">
+        <p>
+          O servidor de vídeo atingiu o limite de uso, então a sala passou para a conexão direta (P2P). Em vez de a
+          tela passar por um servidor que repassa para todo mundo, quem transmite envia a imagem direto para cada pessoa.
+        </p>
+        <h3>O que isso causa</h3>
+        <ul>
+          <li>Quem transmite gasta mais internet: o envio se repete para cada pessoa assistindo.</li>
+          <li>A qualidade fica limitada (até 2,5 Mbps por pessoa) e cada transmissão aceita até {maxViewers} pessoas.</li>
+          <li>Em algumas redes (parte do 4G e redes de empresa ou faculdade) a conexão pode não fechar.</li>
+          <li>Se o servidor reiniciar, a sala acaba e é preciso criar outra.</li>
+        </ul>
+        <p>Quando o limite do servidor voltar, as próximas salas usam o modo normal sozinhas.</p>
+      </div>
+    </details>
+  );
+}
+
 export function RoomSidebar({
   code,
   members,
@@ -40,6 +69,7 @@ export function RoomSidebar({
   open,
   onClose,
   p2p = false,
+  p2pMaxViewers = 8,
   children
 }: {
   code: string;
@@ -53,6 +83,8 @@ export function RoomSidebar({
   onClose: () => void;
   /** Sala em conexão direta (reserva quando o LiveKit está sem cota). */
   p2p?: boolean;
+  /** Limite de espectadores por transmissão em P2P (vem da configuração da sala). */
+  p2pMaxViewers?: number;
   children?: ReactNode;
 }): JSX.Element {
   const [copyState, setCopyState] = useState<{ ok: boolean; text: string }>();
@@ -113,11 +145,7 @@ export function RoomSidebar({
             <span>Sala {code}</span>
           </span>
         </div>
-        {p2p && (
-          <p className="conn-mode" title="Sem servidor de mídia: quem transmite envia a tela direto para cada pessoa.">
-            Conexão direta (P2P)
-          </p>
-        )}
+        {p2p && <P2pNotice maxViewers={p2pMaxViewers} />}
         <button type="button" className="btn btn-leave" onClick={onLeave}>
           <LeaveIcon size={18} />
           Sair da sala
