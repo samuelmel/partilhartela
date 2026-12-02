@@ -30,32 +30,54 @@ function MemberRow({ member }: { member: Member }): JSX.Element {
   );
 }
 
-/** Aviso de que a sala está em conexão direta, com o que muda em relação ao modo normal. */
+/** Selo pequeno de "conexão direta"; ao clicar abre um balão explicando o que muda. */
 function P2pNotice({ maxViewers }: { maxViewers: number }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: PointerEvent): void => {
+      if (!box.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
   return (
-    <details className="p2p-notice">
-      <summary>
-        <AlertIcon size={16} />
-        <span className="p2p-notice-title">
-          <strong>Você está usando o P2P</strong>
-          <span>Conexão direta · clique para saber o que muda</span>
-        </span>
-      </summary>
-      <div className="p2p-notice-body">
-        <p>
-          O servidor de vídeo atingiu o limite de uso, então a sala passou para a conexão direta (P2P). Em vez de a
-          tela passar por um servidor que repassa para todo mundo, quem transmite envia a imagem direto para cada pessoa.
-        </p>
-        <h3>O que isso causa</h3>
-        <ul>
-          <li>Quem transmite gasta mais internet: o envio se repete para cada pessoa assistindo.</li>
-          <li>A qualidade fica limitada (até 2,5 Mbps por pessoa) e cada transmissão aceita até {maxViewers} pessoas.</li>
-          <li>Em algumas redes (parte do 4G e redes de empresa ou faculdade) a conexão pode não fechar.</li>
-          <li>Se o servidor reiniciar, a sala acaba e é preciso criar outra.</li>
-        </ul>
-        <p>Quando o limite do servidor voltar, as próximas salas usam o modo normal sozinhas.</p>
-      </div>
-    </details>
+    <div className="p2p-notice" ref={box}>
+      <button
+        type="button"
+        className="p2p-chip"
+        aria-expanded={open}
+        aria-controls="p2p-info"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <AlertIcon size={14} />
+        Você está usando P2P
+      </button>
+      {open && (
+        <div id="p2p-info" className="p2p-pop" role="dialog" aria-label="O que é o P2P">
+          <strong>O que é o P2P</strong>
+          <p>
+            O servidor de vídeo chegou no limite, então a tela vai direto de quem transmite para cada pessoa, sem
+            servidor no meio.
+          </p>
+          <ul>
+            <li>Quem transmite usa mais internet (envia uma cópia por pessoa).</li>
+            <li>Qualidade menor e no máximo {maxViewers} pessoas por transmissão.</li>
+            <li>Em algumas redes (4G, empresa) pode não conectar.</li>
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 
