@@ -42,6 +42,7 @@ export function RoomScreen({
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [playbackError, setPlaybackError] = useState('');
+  const [dismissedNotice, setDismissedNotice] = useState('');
   const reconnecting = connection === ConnectionState.Reconnecting || connection === ConnectionState.SignalReconnecting;
   const me = snapshot.members.find((member) => member.isLocal)?.name ?? 'Você';
 
@@ -111,6 +112,13 @@ export function RoomScreen({
         </header>
 
         <div className="banners">
+          {session.notice && session.notice !== dismissedNotice && (
+            <p className="notice" role="status">
+              <AlertIcon size={18} />
+              <span>{session.notice}</span>
+              <button type="button" className="btn btn-quiet" onClick={() => setDismissedNotice(session.notice ?? '')}>Ok</button>
+            </p>
+          )}
           {reconnecting && (
             <p className="notice notice-warn" role="status"><span className="spinner" aria-hidden="true" />Conexão instável. Reconectando à sala…</p>
           )}
@@ -146,7 +154,7 @@ export function RoomScreen({
         />
 
         {room instanceof P2pRoom
-          ? <P2pShareDock room={room} local={snapshot.local} support={support} rpgActive={rpg.active} />
+          ? <P2pShareDock room={room} local={snapshot.local} support={support} rpgActive={rpg.active} handoff={session.handoff} />
           : <ShareDock room={room} local={snapshot.local} support={support} />}
       </main>
 

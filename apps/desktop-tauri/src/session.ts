@@ -20,11 +20,12 @@ export class SessionExpiredError extends Error {}
 export const tokenServer = import.meta.env.VITE_TOKEN_SERVER_URL ?? 'http://localhost:8787';
 export const webAppUrl = import.meta.env.VITE_WEB_APP_URL ?? '';
 
-export type Session = { room: RoomLike; code: string; hostKey?: string };
+/** `notice` = aviso único mostrado na sala (ex.: migração para P2P). */
+export type Session = { room: RoomLike; code: string; hostKey?: string; notice?: string };
 
 /** `/rooms/:code/token` é a mesma rota usada pelo desktop e pela web. */
-export async function requestGrant(code: string, nickname: string): Promise<RoomGrant> {
-  return postGrant(`/rooms/${code}/token`, nickname);
+export async function requestGrant(code: string, nickname: string, livekitFailed = false): Promise<RoomGrant> {
+  return postGrant(`/rooms/${code}/token`, nickname, livekitFailed);
 }
 
 /** `POST /rooms`: cria a sala e devolve o `hostKey` do criador (liga/desliga o modo RPG). */

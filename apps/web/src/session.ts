@@ -8,7 +8,14 @@ export const tokenServer = import.meta.env.VITE_TOKEN_SERVER_URL ?? 'http://loca
 // Página "latest" das Releases: o nome do .exe muda a cada versão, então não há link direto estável.
 export const downloadUrl = import.meta.env.VITE_DOWNLOAD_URL ?? 'https://github.com/samuelmel/partilhartela/releases/latest';
 
-export type Session = { room: RoomLike; code: string; hostKey?: string };
+/**
+ * Transmissão que estava no ar quando a sala passou do LiveKit para o P2P. `video` é a track da captura, ainda viva
+ * (o LiveKit foi desconectado sem pará-la); sem ela, a pessoa precisa clicar em "Voltar a transmitir" (getDisplayMedia exige gesto).
+ */
+export type ShareHandoff = { video?: MediaStreamTrack; audio?: MediaStreamTrack; audioMuted: boolean; fps: number };
+
+/** `notice` = aviso único mostrado na sala (ex.: migração para P2P); `handoff` = transmissão a retomar no P2P. */
+export type Session = { room: RoomLike; code: string; hostKey?: string; notice?: string; handoff?: ShareHandoff };
 
 /** `/rooms` cria a sala; `/rooms/:code/token` entra numa existente. Mesmas rotas do desktop. */
 export async function requestGrant(path: string, nickname: string, livekitFailed = false): Promise<RoomGrant> {

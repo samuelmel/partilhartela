@@ -12,8 +12,9 @@ Limitações assumidas:
 - O estado da sinalização fica só em memória no servidor. No Render grátis um reinício (deploy ou hibernação) apaga
   as salas do SQLite e, sem `P2P_TICKET_SECRET`, invalida os tickets: a sala P2P acaba e os clientes voltam para a
   tela inicial com aviso. Com o LiveKit a mídia sobrevive ao reinício; em P2P, não.
-- Se a cota acaba com a sala já aberta no LiveKit, quem entra depois vai para P2P e quem já estava continua no
-  LiveKit: os dois grupos não se veem até quem ficou no LiveKit sair e entrar de novo. O Modo RPG é avisado aos dois.
+- Se a cota acaba com a sala já aberta no LiveKit, quem estava lá migra sozinho para P2P (seção 6). Enquanto isso não
+  acontece (até ~30 s, mais o cache de 60 s do teste), os dois grupos podem ficar separados. A mídia não sobrevive à troca:
+  quem transmitia precisa republicar (automático quando possível). O Modo RPG é avisado aos dois.
 
 ## 1. Escolha do modo (servidor)
 
@@ -23,8 +24,8 @@ Variável `MEDIA_MODE` = `auto` (padrão) | `livekit` | `p2p`.
 - `auto`: o servidor testa o LiveKit com um token próprio em `GET <LIVEKIT_URL em http(s)>/rtc/v1/validate?access_token=...`.
   Resposta 429 = cota esgotada → P2P. O resultado fica em cache por 60 s. Erro de rede no teste não muda nada (fica LiveKit).
 - **O modo é fixado por sala** na primeira vez que alguém pede token e fica em memória (`Map<code, mode>`). Uma sala que
-  virou P2P continua P2P até o processo reiniciar. Assim todos que entram depois usam o mesmo modo (exceção nas
-  limitações acima: quem já estava no LiveKit quando a cota acabou).
+  virou P2P continua P2P até o processo reiniciar. Assim todos que entram depois usam o mesmo modo; quem já
+  estava no LiveKit quando a cota acabou migra pela seção 6.
 - Se o cliente tentou o LiveKit e recebeu 429 (detectado por `describeConnectFailure`), ele pede o token de novo com
   `livekitFailed: true` no corpo. O servidor refaz o teste na hora (ignora o cache) e, confirmando 429, marca a sala como P2P.
 
@@ -126,3 +127,28 @@ Sequência do `libwebrtc` validada na Etapa 0: `create_peer_connection` → `Nat
 `sender().set_video_encoder_backend(PreEncoded)` → `set_codec_preferences` (H.264, `profile-level-id=42e01f`
 primeiro) → `create_offer` → `set_local_description` → esperar ICE → oferta. O fmtp leva
 `x-livekit-video-encoder-backend=preencoded`; navegadores ignoram parâmetros desconhecidos.
+
+## 6. Migração do LiveKit para P2P no meio da sessão
+
+`GET /rooms/:code/mode` → `{ "mode": "livekit" | "p2p" }`. Sem ticket (só revela o modo), rate limit de 60/min por IP,
+400 para código inválido e 404 se a sala não existe. Em `MEDIA_MODE=auto`, para sala fixada em `livekit`, o servidor
+consulta `livekitQuotaExhausted()` usando o cache de 60 s (não ignora o cache) e, se der 429, passa a sala para `p2p`
+(mesma lógica de `resolveRoomMode`, com `recheck`). Em `MEDIA_MODE` forçado devolve o modo configurado.
+
+Cliente em sala LiveKit (web e app, via `shared/ui/roomMigration.ts`):
+
+1. A cada 30 s consulta `/rooms/:code/mode`; se vier `p2p`, migra.
+2. Em `RoomEvent.Disconnected` não iniciado pelo cliente (exceto sala encerrada, identidade duplicada e remoção), pede o
+   convite de novo com `livekitFailed: true` antes de voltar para a Home. Se vier `mode: "p2p"`, migra; senão mantém o
+   comportamento de sempre (volta para a Home com o aviso).
+3. Migrar = conectar o `P2pRoom` com o novo convite, desconectar do LiveKit e trocar `session.room` (mantém `code` e
+   `hostKey`). A sala mostra o aviso "O servidor de mídia atingiu o limite; a sala passou para conexão direta."
+4. No máximo uma migração por sala; nada de migrar se o próprio cliente saiu (`leaving`) ou se já há migração em curso.
+5. Quem transmitia retoma:
+   - Web: o LiveKit é desconectado com `room.disconnect(false)` (não para as tracks) e o `P2pShareDock` recebe a mesma
+     `MediaStream` (`session.handoff`) e chama `beginShare`. Se a track já não está `live` (queda forçada, o SDK para as
+     tracks), aparece o botão "Voltar a transmitir" (`getDisplayMedia` exige gesto do usuário).
+   - App Windows: o `ShareDock` percebe a troca de sala e, se havia transmissão (ou o Rust parou sozinho há menos de 30 s
+     pela queda do LiveKit), chama `stop_share` e `p2p_start_share` com a mesma fonte, qualidade, modo e som, e depois
+     `beginShare` (que também reaplica o Modo RPG por `p2p_set_rpg`).
+

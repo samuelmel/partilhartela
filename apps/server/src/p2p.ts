@@ -76,15 +76,18 @@ async function livekitQuotaExhausted(ignoreCache: boolean): Promise<boolean> {
   return exhausted;
 }
 
-/** Modo da sala: fixado na primeira consulta. `livekitFailed` refaz o teste na hora e pode virar a sala para P2P. */
-export async function resolveRoomMode(code: string, livekitFailed = false): Promise<MediaMode> {
+/**
+ * Modo da sala: fixado na primeira consulta. `livekitFailed` refaz o teste na hora (ignora o cache) e pode virar a sala
+ * para P2P. `recheck` reavalia uma sala já fixada em LiveKit usando o cache de 60 s (consulta periódica dos clientes).
+ */
+export async function resolveRoomMode(code: string, livekitFailed = false, recheck = false): Promise<MediaMode> {
   if (configuredMode !== 'auto') {
     roomModes.set(code, configuredMode);
     return configuredMode;
   }
   const current = roomModes.get(code);
   if (current === 'p2p') return 'p2p';
-  if (current === 'livekit' && !livekitFailed) return 'livekit';
+  if (current === 'livekit' && !livekitFailed && !recheck) return 'livekit';
   const mode: MediaMode = (await livekitQuotaExhausted(livekitFailed)) ? 'p2p' : 'livekit';
   // Outra requisição pode ter fixado P2P enquanto esperávamos o teste.
   const final = roomModes.get(code) === 'p2p' ? 'p2p' : mode;

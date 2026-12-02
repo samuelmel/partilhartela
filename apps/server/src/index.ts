@@ -255,6 +255,24 @@ app.post<{ Params: { code: string }; Body: { nickname?: string; share?: boolean;
   }
 });
 
+// Só revela o modo de mídia da sala (sem ticket). Clientes no LiveKit consultam a cada 30 s para migrar para P2P
+// quando a cota acaba com a sala aberta; o teste da cota usa o cache de 60 s.
+app.get<{ Params: { code: string } }>('/rooms/:code/mode', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
+  const code = request.params.code.toUpperCase();
+  if (!isValidRoomCode(code)) {
+    return reply.code(400).send({ error: 'Código de sala inválido. Use 6 caracteres alfanuméricos (ex: ABC123).' });
+  }
+  if (!store.findRoomByCode(code)) {
+    return reply.code(404).send({ error: 'Sala inexistente ou expirada.' });
+  }
+  try {
+    return reply.send({ mode: await resolveRoomMode(code, false, true) });
+  } catch (error) {
+    app.log.error({ err: error }, 'Erro ao consultar o modo da sala');
+    return reply.code(500).send({ error: 'Erro interno do servidor. Tente novamente.' });
+  }
+});
+
 // ---------- Modo RPG ----------
 
 app.put<{ Params: { code: string }; Body: Buffer }>('/rooms/:code/rpg', { bodyLimit: RPG_IMAGE_LIMIT }, async (request, reply) => {

@@ -2,15 +2,16 @@ import { useEffect, useRef, useState, type JSX } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { createRoot } from 'react-dom/client';
-import { DisconnectReason, RoomEvent } from 'livekit-client';
+import { DisconnectReason, RoomEvent, type Room } from 'livekit-client';
 import { P2pRoom } from '../../../shared/ui/p2pRoom';
+import { connectP2pReplacement, migrationNotice, useRoomModePoll } from '../../../shared/ui/roomMigration';
 import { leaveFullscreen } from '../../../shared/ui/useFullscreen';
 import { ConfirmDialog } from '../../../shared/ui/ConfirmDialog';
 import { useDiscordSession } from './discordSession';
 import { Home } from './Home';
 import { UpdateBanner } from './UpdateBanner';
 import { RoomScreen } from './RoomScreen';
-import { tokenServer, type Session } from './session';
+import { connectRoom, requestGrant, tokenServer, type Session } from './session';
 import '../../../shared/ui/base.css';
 import '../../../shared/ui/room.css';
 import './styles.css';
@@ -65,15 +66,84 @@ function App(): JSX.Element {
     };
   }, [discord.loading]);
 
+  // `done`: salas que já migraram (no máximo uma vez); `inflight`: migração em andamento; `leaving`: a pessoa saiu.
+  const migrationRef = useRef<{ inflight?: Promise<boolean>; leaving: boolean; done: Set<string> }>({ leaving: false, done: new Set<string>() });
+
+  /**
+   * LiveKit -> P2P: conecta a sala direta, solta o LiveKit e troca `session.room`. Quem estava transmitindo
+   * retoma sozinho: o ShareDock percebe a troca de sala e republica a mesma fonte pelo caminho P2P.
+   */
+  async function migrateToP2p(from: Room, nickname: string, livekitFailed: boolean): Promise<boolean> {
+    const state = migrationRef.current;
+    // Já há uma migração (ex.: a consulta periódica) quando o LiveKit cai: espera por ela em vez de ir para a Home.
+    // Se ela não migrou e esta chamada vem de uma queda, tenta de novo forçando o teste da cota.
+    while (state.inflight) {
+      if (await state.inflight) return true;
+      if (!livekitFailed) return false;
+    }
+    const current = sessionRef.current;
+    if (!current || current.room !== from || state.leaving || state.done.has(current.code)) return false;
+    const run = runMigration(from, current, nickname, livekitFailed);
+    state.inflight = run;
+    try {
+      return await run;
+    } finally {
+      if (state.inflight === run) state.inflight = undefined;
+    }
+  }
+
+  async function runMigration(from: Room, current: Session, nickname: string, livekitFailed: boolean): Promise<boolean> {
+    const state = migrationRef.current;
+    try {
+      const next = await connectP2pReplacement({
+        regrant: (failed) => requestGrant(current.code, nickname, failed),
+        connect: connectRoom,
+        livekitFailed,
+        hostKey: current.hostKey
+      });
+      if (!next) return false;
+      if (sessionRef.current?.room !== from || state.leaving) {
+        await next.disconnect();
+        return false;
+      }
+      console.info('[PartilharTela] Migrando a sala', current.code, 'do LiveKit para a conexão direta (P2P).');
+      state.done.add(current.code);
+      await from.disconnect().catch(() => undefined);
+      setSession({ ...current, room: next, notice: migrationNotice });
+      return true;
+    } catch (error) {
+      console.warn('[PartilharTela] Não foi possível migrar a sala para a conexão direta:', error);
+      return false;
+    }
+  }
+
+  const migrateRef = useRef(migrateToP2p);
+  migrateRef.current = migrateToP2p;
+  const livekitNickname = session && !(session.room instanceof P2pRoom) ? session.room.localParticipant.name || 'Visitante' : '';
+  useRoomModePoll(session?.room, session?.code, tokenServer, () => {
+    const current = sessionRef.current;
+    if (current && !(current.room instanceof P2pRoom)) void migrateRef.current(current.room, livekitNickname, false);
+  });
+
   useEffect(() => {
     if (!session) return;
     const { room, code } = session;
+    migrationRef.current.leaving = false;
+    const nickname = room instanceof P2pRoom ? '' : room.localParticipant.name || 'Visitante';
     const onDisconnected = (reason?: DisconnectReason) => {
       if (reason === DisconnectReason.CLIENT_INITIATED) return;
-      void leaveFullscreen();
-      setHomeCode(code);
-      setHomeError(lostConnectionMessage(reason, code));
-      setSession(undefined);
+      const definitive = reason === DisconnectReason.ROOM_DELETED
+        || reason === DisconnectReason.DUPLICATE_IDENTITY
+        || reason === DisconnectReason.PARTICIPANT_REMOVED;
+      // Queda do LiveKit: antes de voltar à Home, vê se a sala passou para P2P (cota esgotada).
+      void (async () => {
+        const moved = !definitive && !(room instanceof P2pRoom) && await migrateRef.current(room, nickname, true);
+        if (moved || sessionRef.current?.room !== room) return;
+        void leaveFullscreen();
+        setHomeCode(code);
+        setHomeError(lostConnectionMessage(reason, code));
+        setSession(undefined);
+      })();
     };
     // Fechar a janela sai da sala na hora, sem deixar participante fantasma até o timeout.
     const onPageHide = () => void room.disconnect();
@@ -102,6 +172,7 @@ function App(): JSX.Element {
 
   async function leave(): Promise<void> {
     if (!session) return;
+    migrationRef.current.leaving = true;
     await leaveFullscreen();
     await session.room.disconnect();
     setHomeCode('');

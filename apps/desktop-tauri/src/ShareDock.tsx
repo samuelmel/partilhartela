@@ -58,13 +58,26 @@ export function ShareDock({ room, code, rpgActive }: { room: RoomLike; code: str
   const [notice, setNotice] = useState('');
   const busyRef = useRef(false);
   const applyingRef = useRef(false);
+  // Retomada ao migrar do LiveKit para o P2P: o que este dock precisa lembrar para republicar sem a pessoa fazer nada.
+  const intentRef = useRef(false); // há transmissão desejada (só a pessoa, ao parar, ou uma falha de início, desliga)
+  const staleAtRef = useRef(0); // quando o Rust parou sozinho (a queda do LiveKit derruba a transmissão nativa)
+  const stateRef = useRef<ShareState>('idle');
+  const mutedRef = useRef(false);
+  // Mute escolhido pela pessoa: sobrevive à queda do Rust (que zera `muted`) para a retomada reaplicar.
+  const intentMutedRef = useRef(false);
+  const prevRoomRef = useRef<RoomLike>(room);
+  stateRef.current = state;
+  mutedRef.current = muted;
   const [picker, setPicker] = useState<{ sources: CaptureSource[]; loading: boolean; error: string } | null>(null);
 
   useEffect(() => {
     const unlisten = listen<ShareEvent>('share:state', ({ payload }) => {
       if (payload.state === 'starting') setState('starting');
-      else if (payload.state === 'live') setState('live');
-      else {
+      else if (payload.state === 'live') {
+        staleAtRef.current = 0;
+        setState('live');
+      } else {
+        if (!busyRef.current && !applyingRef.current) staleAtRef.current = Date.now();
         setState('idle');
         setMuted(false);
         if (payload.state === 'error' && payload.message) setNotice(payload.message);
@@ -121,13 +134,13 @@ export function ShareDock({ room, code, rpgActive }: { room: RoomLike; code: str
     }
   }
 
-  async function start(source: CaptureSource, overrides?: { quality: QualityKey; motion: boolean }): Promise<void> {
-    if (busyRef.current) return;
+  async function start(source: CaptureSource, overrides?: { quality: QualityKey; motion: boolean }): Promise<boolean> {
+    if (busyRef.current) return false;
     // Som de um aplicativo: sem escolha própria, sugere o dono da janela transmitida.
     const pid = audioPid ?? (audioMode === 'application' ? source.pid ?? null : null);
     if ((audioMode === 'application' || audioMode === 'system-excluding') && pid === null) {
       setPicker((current) => (current ? { ...current, error: 'Escolha o aplicativo do som antes de transmitir.' } : current));
-      return;
+      return false;
     }
     busyRef.current = true;
     setNotice('');
@@ -156,17 +169,59 @@ export function ShareDock({ room, code, rpgActive }: { room: RoomLike; code: str
         });
       }
       lastSourceRef.current = source;
+      intentRef.current = true;
+      intentMutedRef.current = false;
       setPicker(null);
       setHasAudio(audioMode !== 'none');
       setMuted(false);
+      return true;
     } catch (error) {
+      intentRef.current = false;
       setState('idle');
       if (picker) setPicker((current) => (current ? { ...current, error: errorText(error) } : current));
       else setNotice(errorText(error));
+      return false;
     } finally {
       busyRef.current = false;
     }
   }
+
+  /** Sala migrou do LiveKit para o P2P: para a captura do LiveKit e republica a mesma fonte, qualidade, modo e som. */
+  async function resumeOnP2p(source: CaptureSource): Promise<void> {
+    if (!p2pRoom || busyRef.current || applyingRef.current) return;
+    const wasMuted = intentMutedRef.current;
+    setApplying(true);
+    applyingRef.current = true;
+    setNotice('');
+    try {
+      await invoke('stop_share').catch(() => undefined);
+      if (await start(source)) {
+        if (wasMuted) {
+          await invoke('set_share_audio_muted', { muted: true });
+          p2pRoom.setAudioMuted(true);
+          intentMutedRef.current = true;
+          setMuted(true);
+        }
+      } else {
+        setNotice((current) => `Não foi possível retomar a transmissão na conexão direta. ${current}`.trim());
+      }
+    } catch (error) {
+      setNotice(errorText(error));
+    } finally {
+      applyingRef.current = false;
+      setApplying(false);
+    }
+  }
+
+  useEffect(() => {
+    const previous = prevRoomRef.current;
+    prevRoomRef.current = room;
+    if (previous === room || !p2pRoom || previous instanceof P2pRoom) return;
+    const source = lastSourceRef.current;
+    const recent = stateRef.current === 'live' || Date.now() - staleAtRef.current < 30_000;
+    if (intentRef.current && source && recent) void resumeOnP2p(source);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room]);
 
   /** Troca qualidade ou modo com a transmissão no ar: republica a mesma fonte e o mesmo som com os novos valores. */
   async function changeLive(nextQuality: QualityKey, nextMotion: boolean): Promise<void> {
@@ -194,6 +249,8 @@ export function ShareDock({ room, code, rpgActive }: { room: RoomLike; code: str
   }
 
   async function stop(): Promise<void> {
+    intentRef.current = false;
+    intentMutedRef.current = false;
     try {
       if (p2pRoom) await p2pRoom.endShare();
       await invoke('stop_share');
@@ -206,6 +263,7 @@ export function ShareDock({ room, code, rpgActive }: { room: RoomLike; code: str
     try {
       await invoke('set_share_audio_muted', { muted: !muted });
       p2pRoom?.setAudioMuted(!muted);
+      intentMutedRef.current = !muted;
       setMuted(!muted);
     } catch (error) {
       setNotice(errorText(error));
