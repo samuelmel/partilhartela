@@ -1,19 +1,24 @@
 [package]
-name = "partilhartela-tauri"
-version = "2.1.0"
-description = "App Windows do PartilharTela (Tauri + Rust)"
+name = "partilhartela"
+version = "2.2.0"
+description = "App Windows nativo do PartilharTela (Rust + Win32 + egui)"
 edition = "2021"
 rust-version = "1.77.2"
 
-[lib]
-name = "partilhartela_tauri_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+[[bin]]
+name = "partilhartela"
+path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+winresource = "0.1"
 
 [dependencies]
-tauri = { version = "2", features = [] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+semver = "1"
 livekit = { version = "0.10.1", features = ["rustls-tls-native-roots"] }
 libwebrtc = "0.4.0"
 wasapi = "0.26.0"
@@ -24,11 +29,6 @@ png = "0.17"
 url = "2"
 sha2 = "0.10"
 rand = "0.8"
-tauri-plugin-opener = "2"
-tauri-plugin-deep-link = "2"
-tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 base64 = "0.22"
 windows = { version = "0.62.2", features = [
   "Graphics",
@@ -44,27 +44,32 @@ windows = { version = "0.62.2", features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
   "Win32_Media",
+  "Win32_Media_MediaFoundation",
   "Win32_Security",
   "Win32_Security_Cryptography",
-  "Win32_Media_MediaFoundation",
   "Win32_System",
   "Win32_System_Com",
+  "Win32_System_DataExchange",
   "Win32_System_Diagnostics",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_System_WinRT",
   "Win32_System_WinRT_Direct3D11",
   "Win32_UI",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Perfil de release pensado para build rápido: sem LTO e com compilação incremental, só o crate do
-# app é recompilado a cada mudança (o gargalo era o LTO total reotimizando libwebrtc, livekit e tauri).
-# O gargalo de desempenho do app está no codificador do Windows e no libwebrtc, não no Rust.
+# Perfil de release pensado para build rápido: sem LTO e com compilação incremental.
 [profile.release]
 codegen-units = 16
 incremental = true

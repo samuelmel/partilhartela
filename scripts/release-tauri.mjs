@@ -10,22 +10,26 @@ import path from 'node:path';
 
 const repo = 'samuelmel/partilhartela';
 const dry = process.argv.includes('--dry');
-const conf = JSON.parse(readFileSync('apps/desktop-tauri/src-tauri/tauri.conf.json', 'utf8'));
-const version = conf.version;
+const cargoToml = readFileSync('apps/desktop-tauri/Cargo.toml', 'utf8');
+const versionMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+if (!versionMatch) throw new Error('Versão não encontrada em apps/desktop-tauri/Cargo.toml');
+const version = versionMatch[1];
 const nsisDir = process.env.TAURI_NSIS_DIR ?? 'C:/pt-target/release/bundle/nsis';
 const installer = `PartilharTela_${version}_x64-setup.exe`;
 
-for (const file of [installer, `${installer}.sig`]) {
-  if (!existsSync(path.join(nsisDir, file))) {
-    throw new Error(`Falta ${path.join(nsisDir, file)}. Rode o build e assine o instalador (tauri signer sign).`);
-  }
+if (!existsSync(path.join(nsisDir, installer))) {
+  throw new Error(`Falta ${path.join(nsisDir, installer)}. Gere o instalador NSIS antes de publicar.`);
 }
 
 const work = path.join(tmpdir(), `partilhartela-release-${version}`);
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
 copyFileSync(path.join(nsisDir, installer), path.join(work, installer));
-copyFileSync(path.join(nsisDir, `${installer}.sig`), path.join(work, `${installer}.sig`));
+const sigPath = path.join(nsisDir, `${installer}.sig`);
+const hasSig = existsSync(sigPath);
+if (hasSig) {
+  copyFileSync(sigPath, path.join(work, `${installer}.sig`));
+}
 
 writeFileSync(path.join(work, 'latest.json'), JSON.stringify({
   version,
@@ -33,7 +37,7 @@ writeFileSync(path.join(work, 'latest.json'), JSON.stringify({
   pub_date: new Date().toISOString(),
   platforms: {
     'windows-x86_64': {
-      signature: readFileSync(path.join(nsisDir, `${installer}.sig`), 'utf8').trim(),
+      signature: hasSig ? readFileSync(sigPath, 'utf8').trim() : '',
       url: `https://github.com/${repo}/releases/download/v${version}/${installer}`
     }
   }
@@ -56,7 +60,7 @@ writeFileSync(path.join(work, 'latest.yml'), [
   ''
 ].join('\n'));
 
-const assets = [installer, `${installer}.sig`, 'latest.json', 'latest.yml'].map((name) => path.join(work, name));
+const assets = (hasSig ? [installer, `${installer}.sig`, 'latest.json', 'latest.yml'] : [installer, 'latest.json', 'latest.yml']).map((name) => path.join(work, name));
 console.log(`Release v${version} com: ${assets.map((a) => path.basename(a)).join(', ')}`);
 if (dry) {
   console.log(`--dry: nada foi publicado. Arquivos em ${work}`);

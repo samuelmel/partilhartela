@@ -20,47 +20,25 @@ use libwebrtc::video_frame::EncodedVideoFrame;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::MediaType;
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
 
-use crate::share::{nv12_frame, ShareState, VideoSink};
+use crate::share::{nv12_frame, VideoSink};
+use crate::types::P2pIceServer;
 
 /// Limite da coleta de candidatos ICE (sem trickle: a oferta só sai com tudo coletado).
 const ICE_GATHER_LIMIT: Duration = Duration::from_secs(3);
 /// Id de stream compartilhado por vídeo e áudio, para o navegador agrupá-los em um só `MediaStream`.
 const STREAM_ID: &str = "partilhartela";
 
-/// Aceita `urls` como lista ou como texto único (as duas formas existem no WebRTC).
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Urls {
-    One(String),
-    Many(Vec<String>),
-}
-
-#[derive(Deserialize)]
-pub struct IceServerArg {
-    urls: Urls,
-    username: Option<String>,
-    credential: Option<String>,
-}
-
-impl IceServerArg {
-    #[cfg(test)]
-    pub fn new(urls: Vec<String>) -> Self {
-        Self { urls: Urls::Many(urls), username: None, credential: None }
-    }
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct ViewerStatePayload {
-    peer_id: String,
-    state: &'static str,
-}
-
 /// Chamado com "connected" | "failed" | "closed" a cada mudança de estado de um espectador.
 pub type StateCallback = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
+
+fn to_ice_server(server: P2pIceServer) -> IceServer {
+    IceServer {
+        urls: server.urls.into_vec(),
+        username: server.username.unwrap_or_default(),
+        password: server.credential.unwrap_or_default(),
+    }
+}
 
 struct ViewerSlot {
     id: String,
@@ -126,7 +104,7 @@ impl P2pHub {
     pub async fn add_viewer(
         &self,
         peer_id: &str,
-        ice_servers: Vec<IceServerArg>,
+        ice_servers: Vec<P2pIceServer>,
         on_state: StateCallback,
     ) -> Result<String, String> {
         // Pedido repetido do mesmo espectador (nova tentativa): descarta a conexão antiga.
@@ -136,15 +114,8 @@ impl P2pHub {
         config.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
         config.ice_servers = ice_servers
             .into_iter()
-            .filter(|server| !matches!(&server.urls, Urls::Many(urls) if urls.is_empty()))
-            .map(|server| IceServer {
-                urls: match server.urls {
-                    Urls::One(url) => vec![url],
-                    Urls::Many(urls) => urls,
-                },
-                username: server.username.unwrap_or_default(),
-                password: server.credential.unwrap_or_default(),
-            })
+            .filter(|server| !server.urls.clone().into_vec().is_empty())
+            .map(to_ice_server)
             .collect();
         let pc = self
             .factory
@@ -414,33 +385,7 @@ impl VideoSink for P2pSink {
     }
 }
 
-#[tauri::command]
-pub async fn p2p_add_viewer(
-    app: AppHandle,
-    state: State<'_, ShareState>,
-    peer_id: String,
-    ice_servers: Vec<IceServerArg>,
-) -> Result<String, String> {
-    let hub = state.p2p_hub()?;
-    let on_state: StateCallback = Arc::new(move |peer_id, state| {
-        let _ = app.emit("p2p-viewer-state", ViewerStatePayload { peer_id: peer_id.to_owned(), state });
-    });
-    hub.add_viewer(&peer_id, ice_servers, on_state).await
-}
 
-#[tauri::command]
-pub async fn p2p_accept_answer(state: State<'_, ShareState>, peer_id: String, sdp: String) -> Result<(), String> {
-    state.p2p_hub()?.accept_answer(&peer_id, &sdp).await
-}
-
-#[tauri::command]
-pub async fn p2p_remove_viewer(state: State<'_, ShareState>, peer_id: String) -> Result<(), String> {
-    // Sem transmissão P2P não há o que remover: não é erro (o espectador pode sair depois do fim).
-    if let Ok(hub) = state.p2p_hub() {
-        hub.remove_viewer(&peer_id);
-    }
-    Ok(())
-}
 
 // Teste de ponta a ponta no mesmo processo: encoder H.264 real do Windows com frames sintéticos ->
 // `P2pHub::add_viewer` (a mesma função do comando) -> receptor local -> `get_stats`.
@@ -477,6 +422,10 @@ mod tests {
         for (index, value) in buffer[luma..].iter_mut().enumerate() {
             *value = if index % 2 == 0 { 100 + (tick & 0x1F) as u8 } else { 150 };
         }
+    }
+
+    fn ice_servers() -> Vec<P2pIceServer> {
+        Vec::new()
     }
 
     #[test]
@@ -549,7 +498,7 @@ mod tests {
                 let states = states.clone();
                 Arc::new(move |_, state| states.lock().unwrap().push(state))
             };
-            let offer_sdp = hub.add_viewer("viewer-1", vec![IceServerArg::new(vec![])], on_state).await.expect("oferta");
+            let offer_sdp = hub.add_viewer("viewer-1", ice_servers(), on_state).await.expect("oferta");
             assert!(offer_sdp.contains("m=video"), "oferta sem vídeo:\n{offer_sdp}");
             assert!(offer_sdp.contains("H264"), "oferta sem H.264:\n{offer_sdp}");
             assert!(offer_sdp.contains("a=candidate"), "oferta sem candidatos ICE (coleta incompleta):\n{offer_sdp}");
