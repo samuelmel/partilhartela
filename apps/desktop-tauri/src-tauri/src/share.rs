@@ -1,6 +1,7 @@
 // Transmissão da tela pelo Rust. Dois modos compartilham o mesmo loop de captura/encoder:
 // - LiveKit (`start_share`): conecta como um segundo participante (`<identity>-share`) e publica.
 // - P2P (`p2p_start_share`, ver `p2p.rs`): um PeerConnection por espectador, sem servidor de mídia.
+// A webview só pede o token/negocia e chama estes comandos; ela nunca fala mídia com o Rust.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,14 +17,15 @@ use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::{RtcVideoSource, VideoResolution};
 use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
 use livekit::prelude::*;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::media::audio::{self, run_loopback, AudioSource};
 use crate::media::capture::{bgra_to_nv12, parse_source, Capturer, SourceKind};
 use crate::media::encoder::Encoder;
-use crate::p2p::{P2pHub, StateCallback};
-use crate::types::{AppEvent, AudioMode, EventBus, ShareStateKind, SourceKind as AppSourceKind};
+use crate::p2p::P2pHub;
 
-#[derive(Clone, Copy)]
+#[derive(Deserialize, Clone, Copy)]
 pub struct Quality {
     pub width: u32,
     pub height: u32,
@@ -31,8 +33,15 @@ pub struct Quality {
     pub bitrate: u64,
 }
 
-fn emit_state(bus: &EventBus, state: ShareStateKind, message: Option<String>) {
-    bus.send(AppEvent::ShareState { state, message });
+#[derive(Serialize, Clone)]
+struct ShareStatePayload {
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+fn emit_state(app: &AppHandle, state: &'static str, message: Option<String>) {
+    let _ = app.emit("share:state", ShareStatePayload { state, message });
 }
 
 /// Para onde vai o vídeo codificado: um destino só (LiveKit) ou um por espectador (P2P).
@@ -81,7 +90,7 @@ impl VideoSink for SingleSink {
 
 enum SessionKind {
     LiveKit { room: Arc<Room>, video: LocalTrackPublication, audio: Option<LocalTrackPublication> },
-    P2p { hub: Arc<P2pHub>, on_viewer_state: StateCallback },
+    P2p(Arc<P2pHub>),
 }
 
 pub struct ShareSession {
@@ -90,33 +99,21 @@ pub struct ShareSession {
     muted: Arc<AtomicBool>,
     kind: SessionKind,
     threads: Vec<JoinHandle<()>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Vec<tauri::async_runtime::JoinHandle<()>>,
 }
 
 #[derive(Default)]
-struct ShareStateInner {
+pub struct ShareState {
     current: Mutex<Option<ShareSession>>,
     busy: AtomicBool,
     next_id: AtomicU64,
 }
 
-#[derive(Clone, Default)]
-pub struct ShareState {
-    inner: Arc<ShareStateInner>,
-}
-
 impl ShareState {
     /// Hub P2P da transmissão atual (erro se não há transmissão P2P).
     pub fn p2p_hub(&self) -> Result<Arc<P2pHub>, String> {
-        match self.inner.current.lock().unwrap().as_ref().map(|session| &session.kind) {
-            Some(SessionKind::P2p { hub, .. }) => Ok(hub.clone()),
-            _ => Err("Não há transmissão P2P em andamento.".to_owned()),
-        }
-    }
-
-    fn p2p_state_callback(&self) -> Result<StateCallback, String> {
-        match self.inner.current.lock().unwrap().as_ref().map(|session| &session.kind) {
-            Some(SessionKind::P2p { on_viewer_state, .. }) => Ok(on_viewer_state.clone()),
+        match self.current.lock().unwrap().as_ref().map(|session| &session.kind) {
+            Some(SessionKind::P2p(hub)) => Ok(hub.clone()),
             _ => Err("Não há transmissão P2P em andamento.".to_owned()),
         }
     }
@@ -154,13 +151,14 @@ fn target_size(source: (u32, u32), quality: &Quality) -> (u32, u32) {
     (width, height)
 }
 
-fn audio_source(mode: AudioMode, pid: Option<u32>) -> Result<Option<AudioSource>, String> {
+fn audio_source(mode: &str, pid: Option<u32>) -> Result<Option<AudioSource>, String> {
     let need_pid = || pid.filter(|pid| *pid != 0).ok_or_else(|| "Escolha o aplicativo do som.".to_owned());
     match mode {
-        AudioMode::None => Ok(None),
-        AudioMode::System => Ok(Some(AudioSource::System)),
-        AudioMode::Application => Ok(Some(AudioSource::Application(need_pid()?))),
-        AudioMode::SystemExcluding => Ok(Some(AudioSource::SystemExcluding(need_pid()?))),
+        "none" => Ok(None),
+        "system" => Ok(Some(AudioSource::System)),
+        "application" => Ok(Some(AudioSource::Application(need_pid()?))),
+        "system-excluding" => Ok(Some(AudioSource::SystemExcluding(need_pid()?))),
+        _ => Err("Modo de áudio inválido.".to_owned()),
     }
 }
 
@@ -179,25 +177,19 @@ fn validate(quality: &Quality) -> Result<(), String> {
 
 /// Passos comuns aos dois modos antes de conectar: valida, trava `busy` e restaura janela minimizada.
 async fn begin(
-    bus: &EventBus,
+    app: &AppHandle,
     quality: &Quality,
-    audio: AudioMode,
+    audio: &str,
     audio_pid: Option<u32>,
     source: Option<&str>,
-) -> Result<(Option<AudioSource>, Option<(AppSourceKind, u64)>), String> {
+) -> Result<(Option<AudioSource>, Option<(SourceKind, u64)>), String> {
     validate(quality)?;
     let audio_source = audio_source(audio, audio_pid)?;
-    let source = source.map(parse_source).transpose()?.map(|(k, id)| {
-        let app_kind = match k { SourceKind::Screen => AppSourceKind::Screen, SourceKind::Window => AppSourceKind::Window };
-        (app_kind, id)
-    });
-    emit_state(bus, ShareStateKind::Starting, None);
+    let source = source.map(parse_source).transpose()?;
+    emit_state(app, "starting", None);
     if let Some((kind, id)) = source {
-        let kind = match kind {
-            AppSourceKind::Screen => AppSourceKind::Screen,
-            AppSourceKind::Window => AppSourceKind::Window,
-        };
-        let _ = tokio::task::spawn_blocking(move || crate::sources::restore_if_minimized(kind, &id.to_string())).await;
+        // Janela minimizada: o capturador só a enxerga depois de restaurada.
+        let _ = tauri::async_runtime::spawn_blocking(move || crate::sources::restore_if_minimized(kind, id)).await;
     }
     Ok((audio_source, source))
 }
@@ -205,102 +197,88 @@ async fn begin(
 /// Uma sessão que sobrou (o webview perdeu a sala sem chamar `stop_share`) é encerrada antes da nova,
 /// senão a captura, o encoder e o áudio antigos ficariam rodando sem dono.
 async fn discard_previous(state: &ShareState) {
-    let previous = state.inner.current.lock().unwrap().take();
+    let previous = state.current.lock().unwrap().take();
     if let Some(previous) = previous {
         teardown(previous).await;
     }
 }
 
-fn finish_start(bus: &EventBus, state: &ShareState, result: Result<ShareSession, String>) -> Result<(), String> {
+fn finish_start(app: &AppHandle, state: &ShareState, result: Result<ShareSession, String>) -> Result<(), String> {
     match result {
         Ok(session) => {
-            *state.inner.current.lock().unwrap() = Some(session);
-            emit_state(bus, ShareStateKind::Live, None);
+            *state.current.lock().unwrap() = Some(session);
+            emit_state(app, "live", None);
             Ok(())
         }
         Err(message) => {
-            emit_state(bus, ShareStateKind::Error, Some(message.clone()));
+            emit_state(app, "error", Some(message.clone()));
             Err(message)
         }
     }
 }
 
-impl ShareState {
-    pub async fn start_share(
-        &self,
-        bus: EventBus,
-        url: String,
-        token: String,
-        width: u32,
-        height: u32,
-        fps: u32,
-        bitrate: u64,
-        audio: AudioMode,
-        audio_pid: Option<u32>,
-        source: String,
-    ) -> Result<(), String> {
-        let quality = Quality { width, height, fps, bitrate };
-        if self.inner.busy.swap(true, Ordering::SeqCst) {
-            return Err("Você já está transmitindo.".to_owned());
-        }
-        let _busy = BusyGuard(&self.inner.busy);
-        discard_previous(self).await;
-        let source = (!source.is_empty()).then_some(source.as_str());
-        let (audio_source, source) = begin(&bus, &quality, audio, audio_pid, source).await?;
-        let result = connect_and_publish(&bus, self, url, token, quality, audio_source, source).await;
-        finish_start(&bus, self, result)
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_share(
+    app: AppHandle,
+    state: State<'_, ShareState>,
+    url: String,
+    token: String,
+    quality: Quality,
+    audio: String,
+    source: Option<String>,
+    audio_pid: Option<u32>,
+) -> Result<(), String> {
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("Você já está transmitindo.".to_owned());
     }
+    let _busy = BusyGuard(&state.busy);
+    discard_previous(&state).await;
+    let (audio_source, source) = begin(&app, &quality, &audio, audio_pid, source.as_deref()).await?;
+    let result = connect_and_publish(&app, &state, url, token, quality, audio_source, source).await;
+    finish_start(&app, &state, result)
+}
 
-    /// Inicia a transmissão P2P: captura e encoder sobem já, cada espectador entra depois (`p2p_add_viewer`).
-    pub async fn p2p_start_share(
-        &self,
-        bus: EventBus,
-        width: u32,
-        height: u32,
-        fps: u32,
-        bitrate: u64,
-        audio: AudioMode,
-        audio_pid: Option<u32>,
-        source: String,
-        max_bitrate: u64,
-        on_viewer_state: StateCallback,
-    ) -> Result<(), String> {
-        let quality = Quality { width, height, fps, bitrate };
-        if !(100_000..=50_000_000).contains(&max_bitrate) {
-            return Err("Limite de bitrate P2P inválido.".to_owned());
-        }
-        if self.inner.busy.swap(true, Ordering::SeqCst) {
-            return Err("Você já está transmitindo.".to_owned());
-        }
-        let _busy = BusyGuard(&self.inner.busy);
-        discard_previous(self).await;
-        let source = (!source.is_empty()).then_some(source.as_str());
-        let (audio_source, source) = begin(&bus, &quality, audio, audio_pid, source).await?;
-        let quality = Quality { bitrate: quality.bitrate.min(max_bitrate), ..quality };
-        let result = start_p2p(&bus, self, quality, audio_source, source, on_viewer_state).await;
-        finish_start(&bus, self, result)
+/// Inicia a transmissão P2P: captura e encoder sobem já, cada espectador entra depois (`p2p_add_viewer`).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn p2p_start_share(
+    app: AppHandle,
+    state: State<'_, ShareState>,
+    quality: Quality,
+    audio: String,
+    source: Option<String>,
+    audio_pid: Option<u32>,
+    max_bitrate: u32,
+) -> Result<(), String> {
+    if !(100_000..=50_000_000).contains(&max_bitrate) {
+        return Err("Limite de bitrate P2P inválido.".to_owned());
     }
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("Você já está transmitindo.".to_owned());
+    }
+    let _busy = BusyGuard(&state.busy);
+    discard_previous(&state).await;
+    let (audio_source, source) = begin(&app, &quality, &audio, audio_pid, source.as_deref()).await?;
+    // Bitrate do encoder = min(qualidade escolhida, limite P2P).
+    let quality = Quality { bitrate: quality.bitrate.min(max_bitrate as u64), ..quality };
+    let result = start_p2p(&app, &state, quality, audio_source, source).await;
+    finish_start(&app, &state, result)
 }
 
 /// Cria a thread de captura e espera ela informar o tamanho da tela e se há encoder do Windows.
 /// Devolve o canal para entregar o destino do vídeo (a captura só começa a enviar depois disso).
 async fn spawn_capture(
     quality: Quality,
-    source: Option<(AppSourceKind, u64)>,
+    source: Option<(SourceKind, u64)>,
     stop: &Arc<AtomicBool>,
     rpg: &Arc<AtomicBool>,
     error_tx: &tokio::sync::mpsc::UnboundedSender<String>,
 ) -> Result<(CaptureInfo, mpsc::Sender<Box<dyn VideoSink>>, Vec<JoinHandle<()>>), String> {
+    // A captura nasce numa thread própria (os objetos D3D não cruzam threads); ela avisa o tamanho da tela.
     let (size_tx, size_rx) = mpsc::channel::<Result<CaptureInfo, String>>();
     let (sink_tx, sink_rx) = mpsc::channel::<Box<dyn VideoSink>>();
     let mut threads = Vec::new();
-    let source = source.map(|(kind, id)| {
-        let kind = match kind {
-            AppSourceKind::Screen => SourceKind::Screen,
-            AppSourceKind::Window => SourceKind::Window,
-        };
-        (kind, id)
-    });
     {
         let (stop, rpg, error_tx) = (stop.clone(), rpg.clone(), error_tx.clone());
         threads.push(std::thread::spawn(move || {
@@ -330,7 +308,7 @@ fn spawn_audio(
     muted: &Arc<AtomicBool>,
     error_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     threads: &mut Vec<JoinHandle<()>>,
-    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    tasks: &mut Vec<tauri::async_runtime::JoinHandle<()>>,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
     let (stop, muted, error_tx) = (stop.clone(), muted.clone(), error_tx.clone());
@@ -339,7 +317,7 @@ fn spawn_audio(
             let _ = error_tx.send(message);
         }
     }));
-    tasks.push(tokio::spawn(async move {
+    tasks.push(tauri::async_runtime::spawn(async move {
         while let Some(samples) = rx.recv().await {
             let frame = AudioFrame {
                 data: Cow::Owned(samples),
@@ -365,35 +343,34 @@ fn new_audio_source() -> NativeAudioSource {
 
 /// Erros em andamento (captura, conexão): encerra a sessão e avisa a webview.
 fn spawn_error_watcher(
-    bus: &EventBus,
-    state: &ShareState,
+    app: &AppHandle,
     id: u64,
     mut error_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
-) -> tokio::task::JoinHandle<()> {
-    let (bus, state) = (bus.clone(), state.clone());
-    tokio::spawn(async move {
+) -> tauri::async_runtime::JoinHandle<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
         if let Some(message) = error_rx.recv().await {
+            let state = app.state::<ShareState>();
             let session = {
-                let mut current = state.inner.current.lock().unwrap();
+                let mut current = state.current.lock().unwrap();
                 if current.as_ref().map(|s| s.id) == Some(id) { current.take() } else { None }
             };
             if let Some(session) = session {
                 teardown(session).await;
-                emit_state(&bus, ShareStateKind::Error, Some(message));
+                emit_state(&app, "error", Some(message));
             }
         }
     })
 }
 
 async fn start_p2p(
-    bus: &EventBus,
+    app: &AppHandle,
     state: &ShareState,
     quality: Quality,
     audio_mode: Option<AudioSource>,
-    source: Option<(AppSourceKind, u64)>,
-    on_viewer_state: StateCallback,
+    source: Option<(SourceKind, u64)>,
 ) -> Result<ShareSession, String> {
-    let id = state.inner.next_id.fetch_add(1, Ordering::SeqCst);
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicBool::new(false));
     let muted = Arc::new(AtomicBool::new(false));
     let rpg = Arc::new(AtomicBool::new(false));
@@ -420,20 +397,20 @@ async fn start_p2p(
         join_threads(threads).await;
         return Err("A captura da tela terminou antes de começar.".to_owned());
     }
-    tasks.push(spawn_error_watcher(bus, state, id, error_rx));
-    Ok(ShareSession { id, stop, muted, kind: SessionKind::P2p { hub, on_viewer_state }, threads, tasks })
+    tasks.push(spawn_error_watcher(app, id, error_rx));
+    Ok(ShareSession { id, stop, muted, kind: SessionKind::P2p(hub), threads, tasks })
 }
 
 async fn connect_and_publish(
-    bus: &EventBus,
+    app: &AppHandle,
     state: &ShareState,
     url: String,
     token: String,
     quality: Quality,
     audio_mode: Option<AudioSource>,
-    source: Option<(AppSourceKind, u64)>,
+    source: Option<(SourceKind, u64)>,
 ) -> Result<ShareSession, String> {
-    let id = state.inner.next_id.fetch_add(1, Ordering::SeqCst);
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicBool::new(false));
     let muted = Arc::new(AtomicBool::new(false));
     let rpg = Arc::new(AtomicBool::new(false));
@@ -450,7 +427,12 @@ async fn connect_and_publish(
 
     let mut room_options = RoomOptions::default();
     room_options.auto_subscribe = false;
-    let connected = Room::connect(&url, &token, room_options).await;
+    let connected = Room::connect(
+        &url,
+        &token,
+        room_options,
+    )
+    .await;
     let (room, mut events) = match connected {
         Ok(pair) => pair,
         Err(error) => {
@@ -475,9 +457,10 @@ async fn connect_and_publish(
     rpg.store(is_rpg(&room.metadata()), Ordering::SeqCst);
     let mut tasks = Vec::new();
 
+    // Eventos da sala: modo RPG (metadata) e queda da conexão.
     {
         let (rpg, error_tx) = (rpg.clone(), error_tx.clone());
-        tasks.push(tokio::spawn(async move {
+        tasks.push(tauri::async_runtime::spawn(async move {
             while let Some(event) = events.recv().await {
                 match event {
                     RoomEvent::RoomMetadataChanged { metadata, .. } => {
@@ -497,6 +480,7 @@ async fn connect_and_publish(
         spawn_audio(audio_mode.unwrap_or(AudioSource::System), source, &stop, &muted, &error_tx, &mut threads, &mut tasks);
     }
 
+    // Entrega a fonte à thread de captura: ela começa a enviar frames.
     if sink_tx.send(Box::new(SingleSink(source))).is_err() {
         stop.store(true, Ordering::SeqCst);
         join_threads(threads).await;
@@ -504,7 +488,7 @@ async fn connect_and_publish(
         return Err("A captura da tela terminou antes de começar.".to_owned());
     }
 
-    tasks.push(spawn_error_watcher(bus, state, id, error_rx));
+    tasks.push(spawn_error_watcher(app, id, error_rx));
 
     Ok(ShareSession { id, stop, muted, kind: SessionKind::LiveKit { room, video, audio: audio_pub }, threads, tasks })
 }
@@ -567,88 +551,65 @@ async fn teardown(session: ShareSession) {
     for task in &session.tasks {
         task.abort();
     }
-        match &session.kind {
-            SessionKind::LiveKit { room, video, audio } => {
-                let participant = room.local_participant();
-                let _ = participant.unpublish_track(&video.sid()).await;
-                if let Some(audio) = audio {
-                    let _ = participant.unpublish_track(&audio.sid()).await;
-                }
-                let _ = room.close().await;
+    match &session.kind {
+        SessionKind::LiveKit { room, video, audio } => {
+            let participant = room.local_participant();
+            let _ = participant.unpublish_track(&video.sid()).await;
+            if let Some(audio) = audio {
+                let _ = participant.unpublish_track(&audio.sid()).await;
             }
-            SessionKind::P2p { hub, .. } => hub.close_all(),
+            let _ = room.close().await;
         }
+        SessionKind::P2p(hub) => hub.close_all(),
+    }
     join_threads(session.threads).await;
 }
 
-impl ShareState {
-    pub async fn stop_share(&self) {
-        let session = self.inner.current.lock().unwrap().take();
-        if let Some(session) = session {
-            teardown(session).await;
-        }
+/// Chamado no fechamento da janela.
+pub fn shutdown(app: &AppHandle) {
+    let state = app.state::<ShareState>();
+    let session = state.current.lock().unwrap().take();
+    if let Some(session) = session {
+        tauri::async_runtime::block_on(teardown(session));
     }
+}
 
-    pub fn set_share_audio_muted(&self, muted: bool) -> Result<(), String> {
-        let current = self.inner.current.lock().unwrap();
-        let session = current.as_ref().ok_or("Você não está transmitindo.")?;
-        match &session.kind {
-            SessionKind::LiveKit { audio, .. } => {
-                let audio = audio.as_ref().ok_or("Esta transmissão não tem áudio para mutar.")?;
-                session.muted.store(muted, Ordering::SeqCst);
-                if muted { audio.mute() } else { audio.unmute() }
+#[tauri::command]
+pub async fn stop_share(app: AppHandle, state: State<'_, ShareState>) -> Result<(), String> {
+    let session = state.current.lock().unwrap().take();
+    if let Some(session) = session {
+        teardown(session).await;
+    }
+    emit_state(&app, "stopped", None);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_share_audio_muted(state: State<'_, ShareState>, muted: bool) -> Result<(), String> {
+    let current = state.current.lock().unwrap();
+    let session = current.as_ref().ok_or("Você não está transmitindo.")?;
+    match &session.kind {
+        SessionKind::LiveKit { audio, .. } => {
+            let audio = audio.as_ref().ok_or("Esta transmissão não tem áudio para mutar.")?;
+            session.muted.store(muted, Ordering::SeqCst);
+            if muted { audio.mute() } else { audio.unmute() }
+        }
+        SessionKind::P2p(hub) => {
+            if !hub.has_audio() {
+                return Err("Esta transmissão não tem áudio para mutar.".to_owned());
             }
-            SessionKind::P2p { hub, .. } => {
-                if !hub.has_audio() {
-                    return Err("Esta transmissão não tem áudio para mutar.".to_owned());
-                }
-                session.muted.store(muted, Ordering::SeqCst);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn p2p_set_rpg(&self, active: bool) -> Result<(), String> {
-        self.p2p_hub()?.set_rpg(active);
-        Ok(())
-    }
-
-    pub async fn p2p_add_viewer(
-        &self,
-        peer_id: String,
-        ice_servers: Vec<crate::types::P2pIceServer>,
-    ) -> Result<String, String> {
-        let hub = self.p2p_hub()?;
-        let on_state = self.p2p_state_callback()?;
-        hub.add_viewer(&peer_id, ice_servers, on_state).await
-    }
-
-    pub async fn p2p_accept_answer(&self, peer_id: String, sdp: String) -> Result<(), String> {
-        self.p2p_hub()?.accept_answer(&peer_id, &sdp).await
-    }
-
-    pub fn p2p_remove_viewer(&self, peer_id: String) {
-        if let Ok(hub) = self.p2p_hub() {
-            hub.remove_viewer(&peer_id);
+            // Mudo em P2P = a thread do WASAPI descarta as amostras (nada é empurrado à fonte Opus).
+            session.muted.store(muted, Ordering::SeqCst);
         }
     }
+    Ok(())
+}
 
-    pub fn shutdown(&self) {
-        let session = self.inner.current.lock().unwrap().take();
-        if let Some(session) = session {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    teardown(session).await;
-                });
-            } else {
-                std::thread::spawn(move || {
-                    if let Ok(runtime) = tokio::runtime::Runtime::new() {
-                        runtime.block_on(teardown(session));
-                    }
-                });
-            }
-        }
-    }
+/// Modo RPG em transmissão P2P: o vídeo para (sem custo de banda), como no LiveKit.
+#[tauri::command]
+pub async fn p2p_set_rpg(state: State<'_, ShareState>, active: bool) -> Result<(), String> {
+    state.p2p_hub()?.set_rpg(active);
+    Ok(())
 }
 
 /// Thread de captura: cria o Capturer, informa o tamanho e envia frames até `stop`.

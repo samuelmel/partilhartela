@@ -1,6 +1,10 @@
-﻿// Lista telas e janelas para o seletor da UI, com miniatura RGBA.
+// Lista telas e janelas para o seletor da webview, com miniatura em PNG (base64).
+
+use base64::Engine;
+use serde::Serialize;
 
 use std::collections::BTreeMap;
+
 use std::ffi::c_void;
 use std::time::Duration;
 
@@ -15,11 +19,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
-use crate::media::capture;
-use crate::types::{AudioProcess, CaptureSourceItem, RgbaImageData, SourceKind};
+use crate::media::capture::{self, SourceKind};
 
 const THUMB_WIDTH: usize = 320;
 const MAX_WINDOWS: usize = 30;
+
+#[derive(Serialize)]
+pub struct SourceInfo {
+    /// `"screen:<id>"` ou `"window:<id>"`, o mesmo valor que `start_share` recebe.
+    id: String,
+    kind: &'static str,
+    title: String,
+    /// `data:image/png;base64,...`; ausente se a miniatura falhou.
+    thumbnail: Option<String>,
+    /// Só em janelas: processo dono, para sugerir o som por aplicativo.
+    pid: Option<u32>,
+    /// Janela minimizada: o capturador só enxerga janelas visíveis, então ela é restaurada ao transmitir.
+    minimized: bool,
+}
 
 struct MinimizedScan {
     own_pid: u32,
@@ -59,31 +76,19 @@ unsafe extern "system" fn collect_minimized(hwnd: HWND, param: LPARAM) -> BOOL {
 }
 
 fn minimized_windows() -> Vec<(u64, String, u32)> {
-    let mut scan = MinimizedScan {
-        own_pid: std::process::id(),
-        found: Vec::new(),
-    };
+    let mut scan = MinimizedScan { own_pid: std::process::id(), found: Vec::new() };
     unsafe {
         let _ = EnumWindows(Some(collect_minimized), LPARAM(&mut scan as *mut MinimizedScan as isize));
     }
     scan.found
 }
 
-fn parse_source_id(id: &str) -> Option<u64> {
-    // Aceita "screen:<n>" / "window:<n>" ou o valor numérico puro.
-    id.rsplit(':').next().and_then(|v| v.parse::<u64>().ok())
-}
-
 /// Restaura a janela se estiver minimizada: sem isso o capturador não a encontra.
-pub fn restore_if_minimized(kind: SourceKind, id: &str) {
+pub fn restore_if_minimized(kind: SourceKind, id: u64) {
     if kind != SourceKind::Window {
         return;
     }
-    let Some(handle) = parse_source_id(id) else {
-        eprintln!("[PartilharTela] ID de janela inválido para restauração: {id}");
-        return;
-    };
-    let hwnd = HWND(handle as usize as *mut _);
+    let hwnd = HWND(id as usize as *mut _);
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -92,83 +97,61 @@ pub fn restore_if_minimized(kind: SourceKind, id: &str) {
     }
 }
 
-fn to_capture_kind(kind: SourceKind) -> capture::SourceKind {
-    match kind {
-        SourceKind::Screen => capture::SourceKind::Screen,
-        SourceKind::Window => capture::SourceKind::Window,
-    }
-}
-
-fn thumbnail(kind: SourceKind, id: u64) -> Option<RgbaImageData> {
-    let (bgra, width, height) = capture::snapshot(to_capture_kind(kind), id)?;
+fn thumbnail(kind: SourceKind, id: u64) -> Option<String> {
+    let (bgra, width, height) = capture::snapshot(kind, id)?;
     let (width, height) = (width as usize, height as usize);
-    let out_w = THUMB_WIDTH.min(width.max(1));
-    let out_h = ((height * out_w) / width.max(1)).max(1);
-    let mut rgba = Vec::with_capacity(out_w * out_h * 4);
+    let out_w = THUMB_WIDTH.min(width);
+    let out_h = (height * out_w / width).max(1);
+    let mut rgb = Vec::with_capacity(out_w * out_h * 3);
     for y in 0..out_h {
-        let sy = ((y * height) / out_h).min(height.saturating_sub(1));
+        let sy = (y * height / out_h).min(height - 1);
         for x in 0..out_w {
-            let sx = ((x * width) / out_w).min(width.saturating_sub(1));
-            let i = (sy * width + sx) * 4;
-            // BGRA -> RGBA
-            rgba.extend_from_slice(&[bgra[i + 2], bgra[i + 1], bgra[i], 255]);
+            let i = (sy * width + (x * width / out_w).min(width - 1)) * 4;
+            rgb.extend_from_slice(&[bgra[i + 2], bgra[i + 1], bgra[i]]);
         }
     }
-    Some(RgbaImageData {
-        width: out_w as u32,
-        height: out_h as u32,
-        rgba,
-    })
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, out_w as u32, out_h as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.write_header().ok()?.write_image_data(&rgb).ok()?;
+    }
+    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png_bytes)))
 }
 
-fn collect_sources() -> Result<Vec<CaptureSourceItem>, String> {
+fn collect() -> Result<Vec<SourceInfo>, String> {
     let mut items = Vec::new();
     for (kind, limit) in [(SourceKind::Screen, usize::MAX), (SourceKind::Window, MAX_WINDOWS)] {
-        let capture_kind = to_capture_kind(kind);
-        for (index, source) in capture::list(capture_kind)?.into_iter().take(limit).enumerate() {
+        for (index, source) in capture::list(kind)?.into_iter().take(limit).enumerate() {
             let title = match kind {
                 SourceKind::Screen => format!("Tela {}", index + 1),
                 SourceKind::Window => source.title(),
             };
-            let native_id = source.id();
-            items.push(CaptureSourceItem {
-                id: format!("{}:{native_id}", kind_label(kind)),
-                kind,
+            items.push(SourceInfo {
+                id: format!("{}:{}", kind.label(), source.id()),
+                kind: kind.label(),
                 title,
-                thumbnail: thumbnail(kind, native_id),
-                pid: (kind == SourceKind::Window).then(|| window_pid(native_id)).flatten(),
+                thumbnail: thumbnail(kind, source.id()),
+                pid: (kind == SourceKind::Window).then(|| window_pid(source.id())).flatten(),
                 minimized: false,
             });
         }
     }
-
-    // Inclui janelas minimizadas, que o DesktopCapturer não lista.
     for (handle, title, pid) in minimized_windows().into_iter().take(MAX_WINDOWS) {
         let id = format!("window:{handle}");
         if items.iter().any(|item| item.id == id) {
             continue;
         }
-        items.push(CaptureSourceItem {
-            id,
-            kind: SourceKind::Window,
-            title,
-            thumbnail: None,
-            pid: Some(pid),
-            minimized: true,
-        });
+        items.push(SourceInfo { id, kind: "window", title, thumbnail: None, pid: Some(pid), minimized: true });
     }
     Ok(items)
 }
 
-fn kind_label(kind: SourceKind) -> &'static str {
-    match kind {
-        SourceKind::Screen => "screen",
-        SourceKind::Window => "window",
-    }
-}
-
-pub async fn list_sources() -> Result<Vec<CaptureSourceItem>, String> {
-    tokio::task::spawn_blocking(collect_sources)
+#[tauri::command]
+pub async fn list_sources() -> Result<Vec<SourceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(collect)
         .await
         .map_err(|_| "Não foi possível listar as telas e janelas.".to_owned())?
 }
@@ -177,6 +160,12 @@ fn window_pid(handle: u64) -> Option<u32> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(HWND(handle as usize as *mut _), Some(&mut pid)) };
     (pid != 0).then_some(pid)
+}
+
+#[derive(Serialize)]
+pub struct AudioProcess {
+    pid: u32,
+    name: String,
 }
 
 unsafe extern "system" fn collect_window_pids(hwnd: HWND, param: LPARAM) -> BOOL {
@@ -194,25 +183,13 @@ unsafe extern "system" fn collect_window_pids(hwnd: HWND, param: LPARAM) -> BOOL
 fn process_names() -> BTreeMap<u32, String> {
     let mut names = BTreeMap::new();
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return names;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return names };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(entry.szExeFile.len());
+            let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
             let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            names.insert(
-                entry.th32ProcessID,
-                exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_owned(),
-            );
+            names.insert(entry.th32ProcessID, exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_owned());
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
@@ -220,27 +197,26 @@ fn process_names() -> BTreeMap<u32, String> {
     names
 }
 
-fn collect_audio_processes() -> Vec<AudioProcess> {
-    let mut pids: Vec<u32> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(collect_window_pids), LPARAM(&mut pids as *mut Vec<u32> as isize));
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    let names = process_names();
-    let own = std::process::id();
-    let mut list: Vec<AudioProcess> = pids
-        .into_iter()
-        .filter(|pid| *pid != own)
-        .filter_map(|pid| names.get(&pid).map(|name| AudioProcess { pid, name: name.clone() }))
-        .collect();
-    list.sort_by_key(|item| item.name.to_lowercase());
-    list
-}
-
 /// Aplicativos com janela visível (candidatos ao som por aplicativo), sem o próprio PartilharTela.
+#[tauri::command]
 pub async fn list_audio_processes() -> Result<Vec<AudioProcess>, String> {
-    tokio::task::spawn_blocking(collect_audio_processes)
-        .await
-        .map_err(|_| "Não foi possível listar os aplicativos.".to_owned())
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut pids: Vec<u32> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(collect_window_pids), LPARAM(&mut pids as *mut Vec<u32> as isize));
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        let names = process_names();
+        let own = std::process::id();
+        let mut list: Vec<AudioProcess> = pids
+            .into_iter()
+            .filter(|pid| *pid != own)
+            .filter_map(|pid| names.get(&pid).map(|name| AudioProcess { pid, name: name.clone() }))
+            .collect();
+        list.sort_by_key(|item| item.name.to_lowercase());
+        list
+    })
+    .await
+    .map_err(|_| "Não foi possível listar os aplicativos.".to_owned())
 }
