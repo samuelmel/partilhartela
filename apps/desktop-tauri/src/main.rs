@@ -98,6 +98,7 @@ fn main() {
             return;
         }
     };
+    let _rt_guard = rt.enter();
 
     let bus = EventBus::default();
     let auth_state = Arc::new(AuthState::default());

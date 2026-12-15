@@ -1,6 +1,6 @@
 Unicode True
 !ifndef VERSION
-  !define VERSION "2.2.0"
+  !define VERSION "2.2.1"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "C:\pt-target\release\partilhartela.exe"
